@@ -165,6 +165,47 @@ it, for example on a PR from a fork, the skill falls back to an orphan branch on
 
 Symlink `gh-pr-media` into `~/.claude/skills/` or `~/.codex/skills/`.
 
+### `handoff`
+
+Writes a handoff document summarising the current conversation, so a fresh agent can
+continue the work. Saved as a `scratch_handoff_*` file in the workspace root. Invoked
+explicitly with `/handoff`.
+
+### `gdoc-comments`
+
+Turns `<!-- COMMENT/TODO/DISCUSSION -->` blocks in a local markdown file into anchored
+Google Docs comments. The main route writes a .docx with Word comments, which Google Docs
+keeps anchored on upload; the Drive API cannot anchor comments itself. A macOS browser
+automation fallback covers existing Google Docs.
+
+### PR and code review skills from tstack
+
+Adapted from [t3dotgg/tstack](https://github.com/t3dotgg/tstack) at
+[`1085050`](https://github.com/t3dotgg/tstack/tree/1085050f3baed1ac724caa4a8166145fb2ac88af).
+Each imported skill retains Theo Browne's MIT licence in its own `LICENSE` file.
+
+- `sol-loop`: bounded code review with GPT Sol 6.1 through the Codex CLI.
+- `babysit-pr`: monitor CI and review findings, using T3's native watcher when
+  available and the bundled `pr-wait` helper elsewhere.
+- `full-stop`: implement, prove, review, file, and monitor a PR, leaving it unmerged.
+  Keeps the upstream trigger, including emphatic “Full stop.” wording.
+- `full-send`: the same complete workflow through an authorized merge. Keeps the
+  upstream “full send” trigger.
+- `council`: three independent reviewers: Sol 6.1 (`codex`), Opus 5.5 (`claude`),
+  and Gemini 4 Argon High (`agy`). Each runs through its own CLI only, including
+  inside T3; never OpenCode or OpenRouter. Defaults to at most three rounds.
+- `file-pr` and `leaving-pr-comments`: dependencies for filing PRs and writing
+  attributed comments. Posting still requires authorization for the task.
+
+Local changes pin the review models and CLI routes, bound council rounds, preserve
+important research-integrity findings in sol-loop, register PRs with T3, and retain
+unresolved review comments across pushes. The watcher documents the no-bot and
+no-CI cases. `modernize` and `takeover` are not included.
+
+Symlink these directories into both `~/.codex/skills/` and `~/.claude/skills/`.
+Install the seven together: `full-stop` uses `full-send`, which uses `sol-loop`,
+`file-pr`, and `babysit-pr`; the PR skills use `leaving-pr-comments`.
+
 ## Licence
 
 MIT.

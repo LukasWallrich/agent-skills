@@ -1,6 +1,6 @@
 ---
 name: upload-public
-description: Upload a local file (screenshot, image, video, log, PDF) to a public Cloudflare R2 bucket and get a stable https URL plus a ready-to-paste markdown snippet. Use to embed an image in a GitHub issue, PR, comment, chat message, or any page that cannot read local paths.
+description: Upload a local file (screenshot, image, video, log, PDF) to a public Cloudflare R2 bucket and get a stable https URL plus a ready-to-paste markdown snippet. Use to share or embed a file in Slack, chat messages or web pages that cannot read local paths. For GitHub PRs, issues and comments, use gh-pr-media instead.
 ---
 
 # Upload a file to a public URL
