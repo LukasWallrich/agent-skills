@@ -1,6 +1,6 @@
 ---
 name: pdf-evidence-crops
-description: Crop source-PDF evidence (a table cell or a quoted passage) into page images with highlight boxes, for audit, coding-check or review pages. Use when showing where a value or quote sits in a PDF, or when evidence screenshots are cropped to the wrong place or lack highlights.
+description: Create or fix a highlighted crop of a specific table cell or passage in a source PDF.
 ---
 
 # PDF evidence crops
@@ -90,3 +90,8 @@ on a relatively positioned wrapper:
                background:rgba(255,214,0,.35);outline:1px solid #d4a300"></span>
 </span>
 ```
+
+Outline only table boxes (status `cell`, `row`, `column`, `value`). A passage has one box per
+line, and neighbouring boxes overlap, so outlines become a tangle of borders: give passage boxes
+the fill alone. When burning boxes into the image, draw all fills into one mask and composite it
+once, so overlaps do not darken.

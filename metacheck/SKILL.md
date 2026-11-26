@@ -1,6 +1,7 @@
 ---
 name: metacheck
-description: Check or review a scientific manuscript (PDF, DOCX, GROBID XML or metacheck JSON) for reporting, statistics, reference and open-science issues using the metacheck R package. Use when the user asks to check, screen, audit or pre-review a paper, preprint or manuscript - e.g. statcheck-style p-value consistency, "marginally significant" wording, non-significant results read as "no effect", effect sizes, power analyses, causal claims, retracted or non-replicated references, reference accuracy, data/code/preregistration availability, repository and code quality, COI and funding statements - or mentions metacheck. The deterministic R modules find candidates; you adjudicate each one in context with quoted evidence and produce an HTML report.
+disable-model-invocation: true
+description: Audit a scientific manuscript for reporting, statistics, reference, and open-science issues with the metacheck R package when the user explicitly requests a metacheck audit.
 ---
 
 # metacheck
