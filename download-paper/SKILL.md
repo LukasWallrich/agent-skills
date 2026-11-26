@@ -280,6 +280,27 @@ Options: `--doi-file dois.txt`, `--profile "Profile 1"`, `--springer-wayf`,
 `--institution-name`, `--keep-profile`. `--no-verify` skips the identity check, so its
 output needs a hand check. Exit 0 only if every DOI produced a file.
 
+### Interactive: the user's own Chrome, waiting for them
+
+For papers the routes above miss, or when sign-ins and bot checks need a person (macOS):
+
+```bash
+$SKILL_DIR/institutional_fetch.py interactive --doi-file failed.txt --out ./pdfs [--sep=--] [--wait 300]
+```
+
+It drives the user's own Chrome profile through Apple Events (in the minimised worker window),
+so sign-ins persist there. Sources run as passes over the whole batch, because OpenAthens holds
+one institution's session at a time: the publisher via `INSTITUTION_OPENATHENS_DOMAIN`, then
+EBSCOhost (`INSTITUTION_EBSCO_PROFILE`, reached through that institution's redirector), then the
+publisher via each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated), then the user.
+APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
+
+At a sign-in page or a bot check the worker window comes to the front, a notification is posted
+(click it to jump to the tab; needs `brew install terminal-notifier`) and the run waits up to
+`--wait` seconds. In the last pass the window opens on `INSTITUTION_OPENURL` (a catalogue OpenURL
+resolver with `{doi}`) or the DOI, and the first PDF the user opens in that window that passes the
+identity check is saved. Run it in the background and tell the user before it starts.
+
 ### Springer's own picker (only if entitled)
 
 `wayf.springernature.com/?redirect_uri=<article>` needs real Playwright clicks:

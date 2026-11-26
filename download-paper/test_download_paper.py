@@ -730,3 +730,21 @@ def test_wait_for_one_chrome_gives_up(monkeypatch):
     monkeypatch.setattr(dp.chrome.time, "sleep", lambda s: None)
     with pytest.raises(dp.chrome.ChromeError, match="another Google Chrome"):
         dp.chrome.wait_for_one_chrome(timeout=-1)
+
+
+def test_doi_org_supplies_metadata_when_crossref_fails(monkeypatch):
+    import json as _json
+    csl = {"title": "A Title", "subtitle": ["Its Subtitle"], "author": [{"family": "Doe"}],
+           "page": "1-9"}
+
+    def fake_fetch(url, timeout=60, accept=""):
+        if "api.crossref.org" in url:
+            return None                               # e.g. a 429
+        assert url.startswith("https://doi.org/") and "csl+json" in accept
+        return _json.dumps(csl).encode()
+
+    monkeypatch.setattr(dp, "fetch_url", fake_fetch)
+    meta = dp.crossref_metadata("10.1234/x")
+    assert meta["title"] == "A Title"
+    assert meta["search_title"] == "A Title: Its Subtitle"
+    assert meta["authors"] == ["Doe"] and meta["pages"] == "1-9"

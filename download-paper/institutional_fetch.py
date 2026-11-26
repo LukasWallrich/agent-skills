@@ -32,6 +32,7 @@ institution / OpenAthens); Chrome's *View ▸ Developer ▸ Allow JavaScript fro
 Apple Events* enabled once. For route 3 also run `export-cookies` afterwards.
 
 Usage:
+  ./institutional_fetch.py interactive --doi-file dois.txt --out ./pdfs
   ./institutional_fetch.py --doi 10.1037/edu0000827 --ebsco [--out out.pdf]
   ./institutional_fetch.py --doi 10.1080/00224545.2024.2439953
   ./institutional_fetch.py export-cookies         # after logging in
@@ -54,10 +55,10 @@ Gotchas learned the hard way:
     everything here goes through the real, visible browser.
 """
 from __future__ import annotations
-import argparse, base64, json, os, re, subprocess, sys, time
+import argparse, base64, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 import tempfile
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import fcntl
 
@@ -480,6 +481,314 @@ def fetch_direct(doi):
     return None
 
 
+# ---- interactive: the user's own Chrome, waiting for them where needed -------
+#: Hosts and paths of sign-in hops (same list as chrome_cdp_download.py).
+LOGIN_MARKERS = ("openathens", "idp.", "sso.", "saml", "login.", "wayf")
+CHALLENGE_RX = re.compile(
+    r"just a moment|attention required|verify you are human|are you a robot|"
+    r"unusual traffic|checking your browser|press (&|and) hold|captcha|"
+    r"access to this page has been denied|one more step|security check", re.I)
+#: 'widget' for a shown captcha, else the title and (short pages only) the text.
+CHALLENGE_JS = ("(function(){var shown=function(e){var r=e.getBoundingClientRect();"
+                "return r.width>60&&r.height>40};"
+                "var w=document.querySelectorAll('#challenge-form,#cf-challenge-running,.cf-turnstile,"
+                ".g-recaptcha,.h-captcha,#px-captcha');"
+                "for(var i=0;i<w.length;i++)if(shown(w[i]))return 'widget';"
+                "var f=document.querySelectorAll('iframe');"
+                "for(var j=0;j<f.length;j++)if(/captcha|challenges[.]cloudflare[.]com|turnstile/i"
+                ".test(f[j].src||'')&&shown(f[j]))return 'widget';"
+                "var b=(document.body&&document.body.innerText)||'';"
+                "return location.href+'\\n'+(document.title||'')+'\\n'+(b.length<1500?b:'')})()")
+PDF_LINKS_JS = ("(function(){var u=[],m=document.querySelector('meta[name=citation_pdf_url]');"
+                "if(m&&m.content)u.push(m.content);"
+                "document.querySelectorAll('a[href]').forEach(function(a){var h=a.href||'';"
+                "if(/^http/.test(h)&&/pdf|epdf|[/]download/i.test(h))u.push(h)});"
+                "return u.slice(0,15).join('\\n')})()")
+
+
+def needs_user(tab):
+    """'sign-in' or 'bot check' when the work tab needs a person, else None."""
+    probe = tab.js_soft(CHALLENGE_JS)
+    if probe == "widget":
+        return "bot check"
+    url, _, rest = probe.partition("\n")
+    parts = urlparse(url)
+    if any(k in parts.netloc + parts.path for k in LOGIN_MARKERS):
+        return "sign-in"
+    return "bot check" if CHALLENGE_RX.search(rest) else None
+
+
+def focus_script(tab_id=""):
+    """AppleScript that brings the worker window (and tab `tab_id`) to the front."""
+    pick = ""
+    if tab_id:
+        pick = ('    set i to 0\n'
+                '    repeat with t in (get every tab of w)\n'
+                '      set i to i + 1\n'
+                f'      if (id of t as string) = "{tab_id}" then set active tab index of w to i\n'
+                '    end repeat\n')
+    return ('tell application "Google Chrome"\n'
+            '  repeat with w in (get every window)\n'
+            f'    if (get URL of every tab of w) contains "{WORKER_URL}" then\n'
+            '      set minimized of w to false\n'
+            f'{pick}'
+            '      set index of w to 1\n'
+            '      exit repeat\n'
+            '    end if\n'
+            '  end repeat\n'
+            '  activate\n'
+            'end tell')
+
+
+def notify(message, tab_id=""):
+    """A macOS notification; clicking it brings the waiting Chrome tab to the front.
+
+    Uses terminal-notifier (Homebrew) for the click action; plain `display
+    notification` is the fallback, whose click opens Script Editor instead.
+    """
+    notifier = shutil.which("terminal-notifier") or "/opt/homebrew/bin/terminal-notifier"
+    if os.path.exists(notifier):
+        command = "osascript -e " + shlex.quote(focus_script(tab_id))
+        subprocess.run([notifier, "-title", "download-paper", "-message", message,
+                        "-sound", "Glass", "-group", "download-paper",
+                        "-execute", command], capture_output=True)
+        return
+    subprocess.run(["osascript", "-e", f"display notification {json.dumps(message)} "
+                    'with title "download-paper" sound name "Glass"'], capture_output=True)
+
+
+def show_worker(tab_id=""):
+    """Bring the worker window, on tab `tab_id`, to the front of the user's Chrome."""
+    _osa(focus_script(tab_id), 15)
+
+
+def hold_for_user(tab, wait, log, what=""):
+    """If the tab needs a sign-in or bot check, show it and wait until it clears.
+
+    Returns False only when the wait ran out with the page still blocked.
+    """
+    why = needs_user(tab)
+    if not why:
+        return True
+    here = tab.js_soft("location.href")
+    log(f"  waiting up to {wait}s for you: {why} in the Chrome window ({here[:100]})")
+    show_worker(tab.id)
+    notify(f"{why.capitalize()} needed in Chrome{(' for ' + what) if what else ''}", tab.id)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(2)
+        if not needs_user(tab):
+            log("  cleared, continuing")
+            time.sleep(3)          # let the post-sign-in redirects land
+            return True
+    log(f"  {why} not completed within {wait}s")
+    return False
+
+
+def worker_tab_ids():
+    """AppleScript ids of every tab in the worker window."""
+    window = _find_worker()
+    if not window:
+        return []
+    out, _ = _osa(f'tell application "Google Chrome" to return id of every tab of window id {window}', 15)
+    return [t.strip() for t in out.split(",") if t.strip().isdigit()]
+
+
+def _tab_by_id(tab_id):
+    t = ChromeTab()
+    t.id = tab_id
+    return t
+
+
+def publisher_attempt(doi, tab, save, wait, via, log):
+    """The DOI's publisher, through OpenAthens institution `via` (or directly)."""
+    landing = f"https://doi.org/{doi}"
+    tab.nav(f"https://go.openathens.net/redirector/{via}?url={quote(landing, safe='')}"
+            if via else landing)
+    time.sleep(3)
+    tab.wait_for_load(30, off_host="doi.org")
+    if not hold_for_user(tab, wait, log, doi):
+        return False
+    tab.wait_for_load(30)
+    here = tab.js_soft("location.href")
+    log(f"  [{via or 'direct'}] at {here[:90]}")
+    links = [u for u in tab.js_soft(PDF_LINKS_JS).split("\n") if u.startswith("http")]
+    for url in list(dict.fromkeys(links + elsevier_pdf_urls(here) + pdf_urls(doi))):
+        tab.nav(url)
+        got_pdf = tab.wait_for_pdf(15)
+        if not got_pdf and needs_user(tab):
+            if hold_for_user(tab, wait, log, doi):
+                got_pdf = tab.wait_for_pdf(20)
+        if got_pdf:
+            data = tab.read_pdf_bytes()
+            if data and data[:4] == b"%PDF" and save(data):
+                log(f"  saved from {url[:80]}")
+                return True
+    log(f"  [{via or 'direct'}] no PDF")
+    return False
+
+
+def ebsco_attempt(doi, tab, save, wait, profile, log, via=""):
+    """EBSCOhost by DOI (PsycInfo, then all databases), through `via`'s OpenAthens."""
+    search = f"https://research.ebsco.com/c/{profile}/search"
+    tab.nav(f"https://go.openathens.net/redirector/{via}?url={quote(search, safe='')}"
+            if via else search)
+    time.sleep(3)
+    tab.wait_for_load(30)
+    if not hold_for_user(tab, wait, log, doi):
+        return False
+    data = fetch_ebsco(tab, doi, profile, all_db=True)
+    if data and save(data):
+        log("  saved from EBSCOhost")
+        return True
+    log("  [EBSCOhost] no PDF")
+    return False
+
+
+def manual_attempt(doi, tab, save, wait, start_url, log):
+    """The user finds the PDF; any PDF in the worker window that is this paper is kept."""
+    tab.nav(start_url)
+    log(f"  no PDF found; open it in the Chrome window (any tab of it) within {wait}s")
+    show_worker(tab.id)
+    notify(f"Open the PDF for {doi} in the Chrome window", tab.id)
+    rejected, deadline = set(), time.time() + wait
+    while time.time() < deadline:
+        time.sleep(3)
+        for tab_id in worker_tab_ids():
+            other = _tab_by_id(tab_id)
+            url = other.js_soft("document.contentType=='application/pdf'?location.href:''")
+            if not url or url in rejected:
+                continue
+            data = other.read_pdf_bytes()
+            if not data or data[:4] != b"%PDF":
+                continue                      # still loading: look again next round
+            if save(data):
+                log("  captured the PDF you opened")
+                return True
+            rejected.add(url)
+            log("  that PDF is not this paper; still waiting")
+    log(f"  nothing captured within {wait}s")
+    return False
+
+
+#: Publishers whose own site fails under automation; EBSCOhost carries their journals
+#: (APA: PsycArticles), so it goes first and their site is not tried.
+EBSCO_ONLY = ("10.1037/",)
+
+
+def source_passes(institutions, ebsco_profile):
+    """Sources in the order a batch walks them, each as (label, step).
+
+    `step(doi, tab, save, wait, log)` returns True when it saved the PDF. Each
+    source runs over the whole batch before the next starts: OpenAthens holds one
+    institution's session at a time, so alternating per DOI would ask for a
+    sign-in at every switch. APA (EBSCO_ONLY) skips the publisher passes.
+    """
+    first, rest = (institutions[:1] or [""])[0], institutions[1:]
+
+    def publisher(via):
+        def step(doi, tab, save, wait, log):
+            if ebsco_profile and doi.lower().startswith(EBSCO_ONLY):
+                return False
+            return publisher_attempt(doi, tab, save, wait, via, log)
+        return step
+
+    passes = [(f"publisher via {first or 'direct'}", publisher(first))]
+    if ebsco_profile:
+        passes.append((f"EBSCOhost {ebsco_profile}",
+                       lambda doi, tab, save, wait, log:
+                       ebsco_attempt(doi, tab, save, wait, ebsco_profile, log, first)))
+    passes += [(f"publisher via {via}", publisher(via)) for via in rest]
+    return passes
+
+
+def run_interactive(args):
+    """`interactive` mode: a batch of DOIs through the user's own Chrome.
+
+    Each source in `source_passes` runs over every DOI still missing, then the
+    user is asked, one DOI at a time, to open what is left (from the catalogue's
+    OpenURL resolver if INSTITUTION_OPENURL is set).
+    """
+    import download_paper as dp
+    dois = list(args.doi_list)
+    if args.doi_file:
+        dois += [l.split(",")[0].strip() for l in Path(args.doi_file).read_text().splitlines()
+                 if l.strip() and not l.lower().startswith("doi")]
+    dois = list(dict.fromkeys(dp.clean_doi(d) for d in dois if d))
+    if not dois:
+        raise SystemExit("No DOIs (--doi / --doi-file).")
+    if len(dois) > 30:
+        raise SystemExit("More than 30 DOIs: licences often prohibit systematic downloading; "
+                         "split the batch only with the user's agreement.")
+    if not chrome_running():
+        raise SystemExit("Start Google Chrome (your own profile) first.")
+    setting = lambda name: os.environ.get(name) or _key(name)
+    institutions = [d.strip() for d in ",".join(
+        [setting("INSTITUTION_OPENATHENS_DOMAIN"), setting("INSTITUTION_OPENATHENS_EXTRA")]
+    ).split(",") if d.strip()]
+    ebsco_profile = setting("INSTITUTION_EBSCO_PROFILE")
+    catalogue = setting("INSTITUTION_OPENURL")
+    passes = source_passes(institutions, ebsco_profile)
+    out_dir = Path(args.out or ".")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log = lambda m: print(m, file=sys.stderr, flush=True)
+    log("Passes: " + "; ".join(label for label, _ in passes)
+        + ("; then you, from the catalogue" if catalogue else "; then you"))
+    out_of = lambda doi: out_dir / (doi.replace("/", args.sep) + ".pdf")
+
+    def done(doi):
+        out = out_of(doi)
+        return out.exists() and out.stat().st_size > 20_000
+
+    def run(step, doi):
+        out = out_of(doi)
+        try:
+            ok = step(doi, lambda d: save_verified(d, doi, out))
+        except ChromeError as e:
+            log(f"  Chrome error: {e}")
+            return False
+        if ok:
+            dp.share_pdf(str(out), doi, "chrome-interactive")
+            print(out, flush=True)
+        return ok
+
+    for doi in dois:
+        if done(doi):
+            log(f"== {doi}\n  already present")
+            print(out_of(doi), flush=True)
+    with ChromeTab() as tab:
+        if not tab.javascript_allowed():
+            raise SystemExit("Turn on View > Developer > Allow JavaScript from Apple Events in Chrome.")
+        for label, step in passes:
+            todo = [d for d in dois if not done(d)]
+            if not todo:
+                break
+            log(f"-- pass: {label} ({len(todo)} DOIs)")
+            for doi in todo:
+                log(f"== {doi}")
+                run(lambda d, save: step(d, tab, save, args.wait, log), doi)
+        todo = [d for d in dois if not done(d)]
+        if todo:
+            log(f"-- pass: you ({len(todo)} DOIs)")
+        for doi in todo:
+            log(f"== {doi}")
+            start = catalogue.format(doi=quote(doi, safe="")) if catalogue else f"https://doi.org/{doi}"
+            if not run(lambda d, save: manual_attempt(d, tab, save, args.wait, start, log), doi):
+                log("  no verified PDF")
+        tab.minimise()
+    raise SystemExit(1 if any(not done(d) for d in dois) else 0)
+
+
+def _key(name):
+    path = Path.home() / ".claude" / "api_keys.env"
+    if path.exists():
+        for line in path.read_text().splitlines():
+            line = line.strip().removeprefix("export ").strip()
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
 # ---- CLI --------------------------------------------------------------------
 def _identity():
     """download_paper's Crossref lookup and identity check."""
@@ -511,11 +820,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mode", nargs="?", default="fetch")
     ap.add_argument("--doi", default="")
+    ap.add_argument("--doi-file", default="", help="interactive: one DOI per line")
+    ap.add_argument("--wait", type=int, default=300,
+                    help="interactive: seconds to wait for the user each time")
+    ap.add_argument("--sep", default="_", help="interactive: '/' in the DOI becomes this in file names")
     ap.add_argument("--ebsco", action="store_true", help="use the EBSCO route (needs --doi)")
     ap.add_argument("--all-db", action="store_true",
                     help="EBSCO: search all databases, not just PsycInfo")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.mode == "interactive":
+        args.doi_list = [args.doi] if args.doi else []
+        return run_interactive(args)
     if args.mode == "export-cookies":
         print("exported" if export_cookies() else "failed", COOKIES)
         return

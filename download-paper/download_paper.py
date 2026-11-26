@@ -169,14 +169,20 @@ def crossref_metadata(doi):
     half of the title a search cannot find the paper by. `search_title` joins
     the two; the identity check keeps the bare `title`, which is what a PDF is
     guaranteed to print in one piece.
+
+    When the Crossref API fails (often a 429 in batch runs), doi.org content
+    negotiation supplies the same fields as CSL JSON. It is served separately
+    from the API, and also covers DataCite and other registration agencies.
     """
     url = f"https://api.crossref.org/works/{quote(clean_doi(doi), safe='/')}"
     body = fetch_url(url, timeout=15, accept="application/json")
-    if not body:
-        return {}
     try:
-        msg = json.loads(body).get("message", {})
+        msg = json.loads(body).get("message", {}) if body else {}
     except ValueError:
+        msg = {}
+    if not msg.get("title"):
+        msg = doi_org_metadata(doi)
+    if not msg:
         return {}
     # Crossref titles can carry JATS markup ("<i>Drosophila</i>"), which a PDF never prints.
     title, subtitle = ((re.sub(r"<[^>]+>", "", t) if t else t)
@@ -187,6 +193,21 @@ def crossref_metadata(doi):
         "authors": [a["family"] for a in msg.get("author", []) if a.get("family")],
         "pages": msg.get("page") or "",
     }
+
+
+def doi_org_metadata(doi):
+    """CSL JSON from doi.org, shaped like a Crossref `message` (titles as lists)."""
+    body = fetch_url(f"https://doi.org/{quote(clean_doi(doi), safe='/')}", timeout=15,
+                     accept="application/vnd.citationstyles.csl+json")
+    try:
+        csl = json.loads(body) if body else {}
+    except ValueError:
+        return {}
+    if not isinstance(csl, dict) or not csl.get("title"):
+        return {}
+    as_list = lambda v: v if isinstance(v, list) else ([v] if v else [])
+    return {"title": as_list(csl.get("title")), "subtitle": as_list(csl.get("subtitle")),
+            "author": csl.get("author") or [], "page": csl.get("page") or ""}
 
 
 #: A DOI-only acceptance also needs this much of the title on the front two

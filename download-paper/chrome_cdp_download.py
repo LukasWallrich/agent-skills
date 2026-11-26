@@ -106,7 +106,7 @@ BROWSERS = {
 UNAVAILABLE = 2
 DEFAULT_MAX_FETCHES = 30
 #: Hosts and paths of the sign-in hops between a redirector and the publisher.
-LOGIN_MARKERS = ("openathens", "idp.", "saml", "login.", "wayf")
+LOGIN_MARKERS = ("openathens", "idp.", "sso.", "saml", "login.", "wayf")
 
 #: Publisher PDF URLs that can be built from the DOI alone. Inline first.
 TEMPLATES = {
