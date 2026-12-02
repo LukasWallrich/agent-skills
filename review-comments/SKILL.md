@@ -9,7 +9,7 @@ Comments made through the html-comments overlay live in a Google Sheet, one tab 
 slug, reachable through an Apps Script endpoint.
 
 Putting the layer on a page is the **html-comments** skill; deploying a page with it already
-on is **deploy-html**.
+on is **deploy-html** (`--comments`).
 
 ## What you need first
 

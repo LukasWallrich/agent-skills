@@ -68,7 +68,7 @@ could not be made — treat that as unsafe too, and do not embed the slug.
 
 Run it whenever you put a slug into a page by hand: a Quarto `comments-include.html`, a
 GitHub Pages report, any page not published through `deploy-html`. That skill runs this same
-script itself, so a deployed page is already covered.
+script itself under `--comments`, so a page deployed with the layer is already covered.
 
 **Reserve the slug in the same step**, so a second document cannot take the name in the
 window before this page receives its first comment:
@@ -126,7 +126,7 @@ its console.
 
 ## Enable on a page
 
-The deploy-html skill does this for you when it deploys. Do it by hand for Quarto (see below),
+The deploy-html skill does this for you when it deploys with `--comments`. Do it by hand for Quarto (see below),
 for a page opened locally from disk, or when the page is published somewhere else.
 
 Add before `</body>`, **replacing `UNIQUE-PROJECT-SLUG` with a slug you have just run

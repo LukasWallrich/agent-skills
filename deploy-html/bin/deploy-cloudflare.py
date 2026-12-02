@@ -143,7 +143,7 @@ def main() -> None:
     parser.add_argument('source', type=Path, nargs='?')
     parser.add_argument('--slug')
     parser.add_argument('--delete', metavar='SLUG', help='Remove a published report. Its slug stays reserved.')
-    parser.add_argument('--no-comments', action='store_true')
+    parser.add_argument('--comments', action=argparse.BooleanOptionalAction, help='Add or remove the review layer. Default: off for a new report; an update keeps what the live report has.')
     parser.add_argument('--dry-run', action='store_true', help='Stage and validate against the local checkout; claim, push and upload nothing.')
     parser.add_argument('--migrate-from', help='Existing URL of this same report; preserve its comment reservation.')
     parser.add_argument('--state-dir', type=Path, default=DEFAULT_STATE)
@@ -169,8 +169,9 @@ def main() -> None:
     if not re.fullmatch('[a-z0-9][a-z0-9-]{0,62}', worker):
         parser.error('Invalid configured Worker name.')
 
-    def apply(site: Path, reservation: str, url: str) -> dict:
-        """Put this one change into the tree and return the updated registry."""
+    def apply(site: Path, reservation: str, url: str, migrated: str = '') -> tuple[dict, bool]:
+        """Put this one change into the tree; return the updated registry and whether the report has the review layer."""
+        comments = False
         records = load_records(site)
         record = records.get(slug, {})
         if record.get('removed'):
@@ -181,15 +182,21 @@ def main() -> None:
             shutil.rmtree(site / slug)
             records[slug] = {**record, 'removed': True}
         else:
+            previous = migrated
             if (site / slug).exists():
                 if slug not in records:
                     raise ValueError('Existing folder is not a managed report; choose another slug.')
+                previous += (site / slug / 'index.html').read_text()
                 shutil.rmtree(site / slug)
-            prepare(source, site / slug, slug, not args.no_comments)
+            comments = args.comments
+            if comments is None:
+                page = source / 'index.html' if source.is_dir() else source
+                comments = 'HC_CONFIG' in previous + page.read_text()
+            prepare(source, site / slug, slug, comments)
             records[slug] = {'url': url, 'reservation_url': reservation or record.get('reservation_url') or url}
         write_site_files(site, records)
         check_tree(site, records)
-        return records
+        return records, comments
 
     with (state / 'deploy.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -218,10 +225,12 @@ def main() -> None:
                     raise
             else:
                 raise ValueError('Worker already serves a site but the shared site repository is empty. Import the site tree first or choose a new worker_name.')
-        reservation = args.migrate_from or ''
+        reservation, migrated = args.migrate_from or '', ''
         if source is not None:
-            if args.migrate_from and 'hc-doc: ' + slug not in fetch(args.migrate_from).decode():
-                raise ValueError('Migration URL does not identify this report.')
+            if args.migrate_from:
+                migrated = fetch(args.migrate_from).decode()
+                if 'hc-doc: ' + slug not in migrated:
+                    raise ValueError('Migration URL does not identify this report.')
             try:
                 live = fetch(url).decode()
             except urllib.error.HTTPError as error:
@@ -232,8 +241,8 @@ def main() -> None:
                     raise ValueError('Live path contains an unrecognized document; choose another slug.')
         # A rejected push means another machine published first: take its tree and re-apply this one change.
         for attempt in range(2):
-            records = apply(site, reservation, url)
-            if source is not None and not args.no_comments and attempt == 0:
+            records, comments = apply(site, reservation, url, migrated)
+            if comments and attempt == 0:
                 held = records[slug]['reservation_url']
                 check = [str(SKILL.parent / 'html-comments/bin/check-slug.sh'), slug, '--allow-existing-at', held]
                 if held == url:
@@ -268,7 +277,7 @@ def main() -> None:
         for attempt in range(6):
             try:
                 if hashlib.sha256(fetch(url)).digest() == expected:
-                    print('Live: ' + url)
+                    print('Live: ' + url + (' (review layer on)' if comments else ' (no review layer)'))
                     return
             except (urllib.error.URLError, TimeoutError):
                 pass

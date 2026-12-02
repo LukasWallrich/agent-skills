@@ -1,6 +1,6 @@
 ---
 name: deploy-html
-description: Publish a standalone HTML report, plan, findings page, or mock to a public URL using Cloudflare Workers Static Assets, normally with the html-comments review layer. Use when the user explicitly asks to deploy, publish, put online, or give others a link. Use local or tailnet hosting for private previews; this skill is not for a full website. Honor an explicitly chosen hosting provider.
+description: Publish a standalone HTML report, plan, findings page, or mock to a public URL using Cloudflare Workers Static Assets. Adds the html-comments review layer only when the user asks for comments or review. Use when the user explicitly asks to deploy, publish, put online, or give others a link. Use local or tailnet hosting for private previews; this skill is not for a full website. Honor an explicitly chosen hosting provider.
 ---
 
 # Publish an HTML report
@@ -34,8 +34,12 @@ Use an SVG data URI so the favicon needs no separate asset, for example:
 Replace the example emoji with the report's chosen emoji and verify that the
 published HTML retains the favicon link.
 
-The helper injects the review layer, checks document and comment collisions,
-claims the comment slug, deploys, and verifies the **exact new HTML bytes** over HTTPS.
+Publish plain by default. Pass `--comments` when the user asks for comments or says
+"for review"; a bare "deploy", "publish" or "give me a link" is not such a request.
+
+The helper checks document collisions, deploys, and verifies the **exact new HTML
+bytes** over HTTPS. With `--comments` it also injects the review layer, checks comment
+collisions and claims the comment slug.
 Share the verified URL and check relevant linked downloads before finishing.
 
 ## Options
@@ -43,10 +47,10 @@ Share the verified URL and check relevant linked downloads before finishing.
 | Option | Effect |
 |---|---|
 | `--slug <slug>` | Descriptive report path and comment slug. Defaults to the filename. |
-| `--no-comments` | Omit injection of the review layer. |
+| `--comments` / `--no-comments` | Add / remove the review layer. With neither, a new report has none and an update keeps what the live report has, so a review in progress survives. |
 | `--dry-run` | Stage and validate against the local checkout; claim, push and upload nothing. |
 | `--delete <slug>` | Remove a published report (no source argument). Its slug stays reserved and cannot be reused. |
-| `--migrate-from <url>` | Move this same marked report from another host, retaining its comment slug and reservation. |
+| `--migrate-from <url>` | Move this same marked report from another host, retaining its review layer, comment slug and reservation. |
 | `--state-dir <path>` | Use a separate managed site state/configuration. |
 | `--provider surge` | Use the original Surge helper, supporting `--domain`, `--force`, and its original options. |
 
@@ -90,8 +94,8 @@ Install the CLI once, then use the installed version without downloading on each
 npm install --prefix ~/.config/deploy-html/tools wrangler@4 --no-audit --no-fund
 ```
 
-The review layer reads `~/.claude/html-comments.config.json`; the sibling
-**html-comments** and **request-secret** skills must be installed. Use **review-comments**
+The sibling **request-secret** skill must be installed. The review layer also needs
+**html-comments** and reads `~/.claude/html-comments.config.json`. Use **review-comments**
 to read feedback. The Surge fallback requires the Surge CLI.
 
 The site repository is authoritative. Every upload replaces the Worker's full asset

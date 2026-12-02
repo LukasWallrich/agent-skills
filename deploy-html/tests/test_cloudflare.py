@@ -80,7 +80,7 @@ class PublishTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_publish_keeps_siblings_and_pushes(self):
-        self.site.run(self.site.machine('mac'), str(self.source), '--slug', 'new-report', '--no-comments')
+        self.site.run(self.site.machine('mac'), str(self.source), '--slug', 'new-report')
         tree = self.site.tree()
         self.assertEqual(tree['older-report/index.html'], 'prior report')
         self.assertIn('new report', tree['new-report/index.html'])
@@ -91,9 +91,9 @@ class PublishTests(unittest.TestCase):
         mac, box = self.site.machine('mac'), self.site.machine('box')
         other = self.base / 'other.html'
         other.write_text('<body>box report</body>')
-        self.site.run(mac, str(self.source), '--slug', 'new-report', '--no-comments')
+        self.site.run(mac, str(self.source), '--slug', 'new-report')
         # The box has never seen the Mac's report; its publish must keep it.
-        self.site.run(box, str(other), '--slug', 'box-report', '--no-comments')
+        self.site.run(box, str(other), '--slug', 'box-report')
         self.assertEqual(set(self.site.uploads[-1]) >= {'new-report/index.html', 'box-report/index.html', 'older-report/index.html'}, True)
 
     def test_redeploys_when_the_repository_moved_during_upload(self):
@@ -101,14 +101,14 @@ class PublishTests(unittest.TestCase):
         other = self.base / 'other.html'
         other.write_text('<body>box report</body>')
         # While the Mac uploads, the box publishes. The Mac must end with the newest tree live.
-        self.site.before_upload = lambda: self.site.run(box, str(other), '--slug', 'box-report', '--no-comments')
-        self.site.run(mac, str(self.source), '--slug', 'new-report', '--no-comments')
+        self.site.before_upload = lambda: self.site.run(box, str(other), '--slug', 'box-report')
+        self.site.run(mac, str(self.source), '--slug', 'new-report')
         self.assertIn('box-report/index.html', self.site.uploads[-1])
         self.assertIn('new-report/index.html', self.site.uploads[-1])
 
     def test_failed_upload_leaves_the_change_in_the_repository(self):
         with self.assertRaisesRegex(ValueError, 'next successful deploy'):
-            self.site.run(self.site.machine('mac'), str(self.source), '--slug', 'new-report', '--no-comments', fail=True)
+            self.site.run(self.site.machine('mac'), str(self.source), '--slug', 'new-report', fail=True)
         self.assertIn('new-report/index.html', self.site.tree())
         self.assertEqual(self.site.uploads, [])
 
@@ -120,7 +120,33 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(json.loads(tree['reports.json'])['older-report']['removed'])
         self.assertNotIn('older-report', tree['index.html'])
         with self.assertRaisesRegex(ValueError, 'stays reserved'):
-            self.site.run(mac, str(self.source), '--slug', 'older-report', '--no-comments')
+            self.site.run(mac, str(self.source), '--slug', 'older-report')
+
+    def test_review_layer_is_opt_in_and_survives_updates(self):
+        mac, layer = self.site.machine('mac'), b'window.HC_CONFIG'
+        home = self.base / 'home'
+        (home / '.claude').mkdir(parents=True)
+        (home / '.claude/html-comments.config.json').write_text(json.dumps({'endpoint': 'https://e', 'assetBase': 'https://a/'}))
+        checks, real_run = [], subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            if str(cmd[0]).endswith('check-slug.sh'):
+                checks.append(cmd)
+                return None
+            return real_run(cmd, *args, **kwargs)
+
+        def publish(*flags):
+            self.site.run(mac, str(self.source), '--slug', 'new-report', *flags)
+            return layer in self.site.uploads[-1]['new-report/index.html']
+
+        with patch.object(deploy.Path, 'home', return_value=home), patch.object(deploy.subprocess, 'run', run):
+            self.assertFalse(publish())
+            self.assertEqual(checks, [])
+            self.assertTrue(publish('--comments'))
+            self.assertEqual(len(checks), 1)
+            self.assertTrue(publish())
+            self.assertFalse(publish('--no-comments'))
+            self.assertFalse(publish())
 
     def test_refuses_an_inconsistent_tree(self):
         site = self.base / 'broken'

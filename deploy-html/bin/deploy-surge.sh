@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Deploy one HTML document to surge.sh with the comment overlay enabled.
+# Deploy one HTML document to surge.sh, with the comment overlay on request.
 #
 #   bin/deploy-doc.sh report.html
 #   bin/deploy-doc.sh report.html --slug zcurve-accuracy-v2
 #   bin/deploy-doc.sh ./site-dir --slug flora-handover
-#   bin/deploy-doc.sh report.html --no-comments
+#   bin/deploy-doc.sh report.html --comments
 #
-# The source file is never modified: the overlay snippet is injected into a
-# staged copy. Re-running on the same document redeploys it to the same domain
+# The source file is never modified: with --comments the overlay snippet is
+# injected into a staged copy. Re-running on the same document redeploys it to the same domain
 # and keeps its slug, so existing comments stay attached.
 #
 # Two collisions are checked before anything is uploaded, because neither is
@@ -25,7 +25,8 @@ Usage: deploy-doc.sh <file.html|dir> [options]
 
   --slug <slug>     comment-tab slug (default: derived from the filename)
   --domain <host>   surge domain (default: <slug>.surge.sh)
-  --no-comments     deploy without the comment overlay
+  --comments        add the comment overlay (default for a new page: off)
+  --no-comments     remove it; without either flag an update keeps what is live
   --force           skip the slug/domain collision checks
   --dry-run         show what would happen; upload nothing
 
@@ -34,11 +35,12 @@ EOF
   exit 1
 }
 
-SRC=""; SLUG=""; DOMAIN=""; COMMENTS=1; FORCE=0; DRY=0
+SRC=""; SLUG=""; DOMAIN=""; COMMENTS=""; FORCE=0; DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --slug)        SLUG="${2:-}"; shift 2 ;;
     --domain)      DOMAIN="${2:-}"; shift 2 ;;
+    --comments)    COMMENTS=1; shift ;;
     --no-comments) COMMENTS=0; shift ;;
     --force)       FORCE=1; shift ;;
     --dry-run)     DRY=1; shift ;;
@@ -65,16 +67,6 @@ if not v:
 print(v)
 ' "$CFG" "$1"
 }
-
-if [ "$COMMENTS" = 1 ]; then
-  [ -f "$CFG" ] || {
-    echo "Missing $CFG — copy $SKILL/config.example.json there and fill it in," >&2
-    echo "or deploy without the overlay using --no-comments." >&2
-    exit 1
-  }
-  ENDPOINT=$(read_cfg endpoint)   || exit 1
-  ASSETBASE=$(read_cfg assetBase) || exit 1
-fi
 
 # ---------------------------------------------------------------- source + slug
 if [ -d "$SRC" ]; then
@@ -125,7 +117,7 @@ http_status() {
 }
 
 # The slug of the document currently served at $DOMAIN, empty if none is
-# readable. Pages deployed with --no-comments carry no overlay config, so every
+# readable. Pages deployed without the overlay carry no overlay config, so every
 # deploy also stamps an hc-doc marker.
 live_slug() {
   local body found
@@ -136,6 +128,19 @@ live_slug() {
   fi
   printf '%s' "$found"
 }
+
+# Without a flag: off for a new page, unchanged for one already live.
+if [ -z "$COMMENTS" ]; then
+  COMMENTS=0
+  DOC_IN="${SRCDIR:+$SRCDIR/index.html}"; DOC_IN="${DOC_IN:-$SRC}"
+  LIVE_BODY="$(tail_of_page "$URL")"
+  if grep -q HC_CONFIG "$DOC_IN" || [[ "$LIVE_BODY" == *HC_CONFIG* ]]; then COMMENTS=1; fi
+fi
+if [ "$COMMENTS" = 1 ]; then
+  [ -f "$CFG" ] || { echo "Missing $CFG — set up the html-comments skill first." >&2; exit 1; }
+  ENDPOINT=$(read_cfg endpoint)   || exit 1
+  ASSETBASE=$(read_cfg assetBase) || exit 1
+fi
 
 if [ "$FORCE" = 1 ]; then
   echo "--force: skipping collision checks."
