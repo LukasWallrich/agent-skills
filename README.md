@@ -113,17 +113,16 @@ rather than a PDF, so that text comes back as a separate, documented outcome (`-
 custom resolvers that break copyright. The shared-cache helpers can seed an existing
 skill cache or harvest identity-checked papers from folders when requested.
 
-The Chrome step needs no manual step: on macOS, with Chrome running and *View ▸ Developer ▸
-Allow JavaScript from Apple Events* switched on, it uses one tab of its own minimised window to
-walk the publisher's PDF URLs and EBSCOhost through your existing logins.
-Publishers often refuse headless browsers, so it drives the real Chrome via `osascript`. Set
-`INSTITUTION_EBSCO_PROFILE` to your library's EBSCO cluster id to include EBSCO.
+The Chrome step needs OpenCode `browse` paired to your running Chrome. It
+opens a background tab of its own to walk the publisher's PDF URLs and EBSCOhost through your
+existing logins; it never copies your profile or cookies. Set `INSTITUTION_EBSCO_PROFILE` to your
+library's EBSCO cluster id to include EBSCO. Without `browse` the step is skipped.
 `--no-browser` skips Chrome; Zotero write authorization and PDF lookup can still open dialogs.
 
 `download_paper.py` is a `uv run --script` file: run it directly, and uv installs its
-dependencies on first use. `institutional_fetch.py` holds the Chrome layer, and its CLI
-runs a single route (EBSCO, or a cookie-jar fetch of the publisher's PDF URL) against one
-DOI.
+dependencies on first use. `institutional_fetch.py` holds the Chrome layer. Its `interactive`
+mode works through a batch with your library access and waits for you at sign-ins; its
+one-DOI form runs EBSCO only.
 
 `SERPAPI_API_KEYS` (comma-separated, tried in order; enables the Google Scholar step) and
 `RESEARCHER_EMAIL` (contact address for the open-access APIs) are read from the

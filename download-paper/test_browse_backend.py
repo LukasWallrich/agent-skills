@@ -11,31 +11,36 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import institutional_fetch as inf
 
 
-def test_browse_connected_respects_env_and_status(monkeypatch):
+@pytest.fixture(autouse=True)
+def no_backend_setting(monkeypatch):
+    monkeypatch.delenv("DOWNLOAD_PAPER_BACKEND", raising=False)
+
+
+@pytest.mark.parametrize("setting", ["", "browse"])
+def test_open_tab_needs_a_connected_browse(monkeypatch, setting):
+    monkeypatch.setenv("DOWNLOAD_PAPER_BACKEND", setting)
     monkeypatch.setattr(inf, "browse_bin", lambda: "/usr/local/bin/browse")
     monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (0, '{"connected": true}', ""))
-    monkeypatch.delenv("DOWNLOAD_PAPER_BACKEND", raising=False)
-    assert inf.browse_connected() is True
-
-    monkeypatch.setenv("DOWNLOAD_PAPER_BACKEND", "applescript")
-    assert inf.browse_connected() is False
-
-    monkeypatch.setenv("DOWNLOAD_PAPER_BACKEND", "auto")
-    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (0, '{"connected": false}', ""))
-    assert inf.browse_connected() is False
-
-
-def test_open_tab_selection_and_forced_browse_error(monkeypatch):
-    monkeypatch.delenv("DOWNLOAD_PAPER_BACKEND", raising=False)
-    monkeypatch.setattr(inf, "browse_connected", lambda: True)
     assert isinstance(inf.open_tab(), inf.BrowseTab)
 
-    monkeypatch.setattr(inf, "browse_connected", lambda: False)
-    assert isinstance(inf.open_tab(), inf.ChromeTab)
-
-    monkeypatch.setenv("DOWNLOAD_PAPER_BACKEND", "browse")
+    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (0, '{"connected": false}', ""))
     with pytest.raises(inf.ChromeError, match="not connected"):
         inf.open_tab()
+
+
+@pytest.mark.parametrize("setting", ["auto", "applescript"])
+def test_retired_backends_are_refused(monkeypatch, setting):
+    monkeypatch.setenv("DOWNLOAD_PAPER_BACKEND", setting)
+    with pytest.raises(inf.ChromeError, match="no longer supported"):
+        inf.open_tab()
+
+
+def test_xdg_open_is_not_taken_for_browse(monkeypatch, tmp_path):
+    (tmp_path / "xdg-open").write_text("")
+    (tmp_path / "browse").symlink_to(tmp_path / "xdg-open")
+    monkeypatch.setattr(inf.shutil, "which", lambda name: str(tmp_path / "browse"))
+    monkeypatch.setattr(inf.Path, "home", lambda: tmp_path)
+    assert inf.browse_bin() is None
 
 
 def test_format_js_result_and_sentinel_extract():
@@ -107,43 +112,148 @@ def test_browse_tab_js_retries_once_on_mid_eval_navigation(monkeypatch):
     assert tab.js("location.href") == "https://sciencedirect.com/science/article/pii/S123"
 
 
-def test_browse_tab_read_pdf_bytes_multi_batch_and_cleanup(monkeypatch, tmp_path):
-    pdf_bytes = b"%PDF-1.7\n" + (b"0123456789abcdef" * 20)
-    full_b64 = base64.b64encode(pdf_bytes).decode("ascii")
-    created_files = []
-    cleanup_called = []
-
-    monkeypatch.setattr(inf, "BROWSE_BATCH_CHARS", 120)
-    monkeypatch.setattr(inf, "BROWSE_CHUNK", 50)
-
-    tab = inf.BrowseTab(tab_id=777, group="download-paper-test")
+def fake_relay(monkeypatch, pdf, write=None):
+    """A relay that serves `pdf` from the page; `write(path, text)` stands in for files.write."""
+    full = base64.b64encode(pdf).decode("ascii")
+    seen = {"paths": [], "evals": [], "code": []}
 
     def fake_run(args, timeout=90, stdin_text=None):
         if args[0] == "eval":
-            cleanup_called.append(json.loads(args[2])["expression"])
+            seen["evals"].append(json.loads(args[2])["expression"])
             return (0, "1", "")
-        if args[0] == "execute":
-            code = json.loads(args[2])["code"]
-            if "fetch(location.href" in code:
-                stdout = f"tab: 777\n{json.dumps({'__browse_pdf__': True, 'total': len(full_b64)})}\n\nPage: 1\n"
-                return (0, stdout, "")
-            m = re.search(r"off = (\d+); off < (\d+);", code)
-            assert m, f"unexpected batch script: {code}"
-            start, end = int(m.group(1)), int(m.group(2))
-            part_file = tmp_path / f"batch-{start}-{end}.b64"
-            part_file.write_text(full_b64[start:end], encoding="ascii")
-            created_files.append(part_file)
-            stdout = json.dumps({"__browse_pdf__": True, "path": str(part_file)}) + "\n\nPage: 0\n"
-            return (0, stdout, "")
-        raise AssertionError(f"unexpected browse call: {args}")
+        code = json.loads(args[2])["code"]
+        seen["code"].append(code)
+        if "fetch(" in code:
+            return (0, f"tab: 777\n{json.dumps({'__browse_pdf__': True, 'total': len(full)})}\n", "")
+        start, end = map(int, re.search(r"off = (\d+); off < (\d+);", code).groups())
+        path = json.loads(re.search(r'files\.write\(("[^"]+")', code).group(1))
+        seen["paths"].append(path)
+        try:
+            (write or inf.Path.write_text)(inf.Path(path), full[start:end])
+        except OSError as e:
+            return (1, "", f"files.write: {e}")
+        return (0, json.dumps({"__browse_pdf__": True}) + "\n", "")
 
     monkeypatch.setattr(inf, "_run_browse", fake_run)
+    return seen
 
-    got = tab.read_pdf_bytes()
-    assert got == pdf_bytes
-    assert len(created_files) >= 3  # exercised multi-batch loop
-    assert all(not f.exists() for f in created_files)  # every temp file removed
-    assert any("delete globalThis.__browse_pdf_b64" in expr for expr in cleanup_called)
+
+def test_pdf_batches_go_through_a_private_absolute_folder(monkeypatch):
+    monkeypatch.setattr(inf, "BROWSE_BATCH_CHARS", 120)
+    monkeypatch.setattr(inf, "BROWSE_CHUNK", 50)
+    pdf = b"%PDF-1.7\n" + (b"0123456789abcdef" * 20)
+    modes = []
+
+    def write(path, text):
+        modes.append(path.parent.stat().st_mode & 0o777)
+        path.write_text(text)
+
+    seen = fake_relay(monkeypatch, pdf, write)
+
+    assert inf.BrowseTab(tab_id=777, group="g").read_pdf_bytes() == pdf
+    assert len(seen["paths"]) >= 3
+    folder = os.path.dirname(seen["paths"][0])
+    assert os.path.isabs(folder) and os.path.realpath(folder) == folder and set(modes) == {0o700}
+    assert not os.path.exists(folder)
+    assert any("delete globalThis.__browse_pdf_b64" in e for e in seen["evals"])
+
+
+def test_a_failed_write_is_an_error_not_a_missing_pdf(monkeypatch):
+    def write(path, text):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    seen = fake_relay(monkeypatch, b"%PDF-1.7\n" + b"x" * 100, write)
+    with pytest.raises(inf.ChromeError, match="could not save it: .*No such file"):
+        inf.BrowseTab(tab_id=777, group="g").read_pdf_bytes()
+    assert not os.path.exists(os.path.dirname(seen["paths"][0]))
+
+
+def test_a_page_that_is_not_a_pdf_is_reported_and_passed_over(monkeypatch, capsys):
+    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (
+        0, json.dumps({"__browse_pdf__": True, "error": "HTTP 403"}), ""))
+    assert inf.BrowseTab(tab_id=777, group="g").read_pdf_bytes() is None
+    assert "HTTP 403" in capsys.readouterr().err
+
+
+class Page:
+    """A tab that is at `here` and, after nav, at `after` (default: it does not move)."""
+    def __init__(self, here, after=None, pdf=False):
+        self.here, self.after, self.pdf, self.fetched = here, after, pdf, []
+
+    def js_soft(self, code):
+        return self.here
+
+    def nav(self, url):
+        self.here = self.after or self.here
+
+    def wait_for_pdf(self, timeout):
+        return self.pdf
+
+    def read_pdf_bytes(self, url=None):
+        self.fetched.append(url)
+        return b"%PDF-1.7"
+
+
+ARTICLE, ATTACHMENT = "https://pub.org/article/1", "https://pub.org/get.pdf"
+
+
+@pytest.mark.parametrize("page, fetched", [
+    (Page(ARTICLE, after=ATTACHMENT, pdf=True), [None]),             # shown in the viewer
+    (Page(ARTICLE), [ATTACHMENT]),                                   # attachment: the tab stayed
+    (Page(ARTICLE, after="https://pub.org/viewer"), []),             # an HTML page instead
+    (Page("https://other.org/x"), []),                               # cross-origin: cannot fetch
+    (Page("about:blank"), []),
+])
+def test_attachments_are_fetched_from_the_article_page(page, fetched):
+    assert bool(inf.nav_then_fetch(page, ATTACHMENT)) == bool(fetched)
+    assert page.fetched == fetched
+
+
+def test_only_this_articles_pdf_links_are_followed():
+    here = "https://mededu.jmir.org/2026/1/e84091"
+    own = ["https://mededu.jmir.org/2026/1/e84091/PDF",
+           "https://cdn.org/download?doi=10.2196%2F84091"]
+    other = ["https://mededu.jmir.org/2026/1/e99999/PDF", "https://x.org/techbrief.pdf",
+             "https://cdn.org/10.2196/840912.pdf"]
+    assert inf.article_pdf_links(own + other, "10.2196/84091", here) == own
+
+    doi, mit = "10.1162/opmi.a.384", "https://direct.mit.edu/opmi/article-pdf/doi/10.1162/OPMI.a.384/2625730/opmi.a.384.pdf"
+    assert inf.article_pdf_links([mit, mit.replace("384", "385")], doi, "https://direct.mit.edu/") == [mit]
+
+
+class Probe:
+    def __init__(self, url, text):
+        self.url, self.text = url, text
+
+    def js_soft(self, code):
+        if code == inf.RESTRICTED_JS:
+            return "yes" if "OA-AP-4032" in self.text else ""
+        return f"{self.url}\n\n{self.text}"
+
+
+def test_an_openathens_refusal_is_not_a_sign_in():
+    login = "https://login.openathens.net/saml/2/sso/bbk.ac.uk"
+    assert inf.needs_user(Probe(login, "Sign in")) == "sign-in"
+    refused = Probe(login, "Access to this resource has been restricted by your organisation OA-AP-4032-01")
+    assert inf.needs_user(refused) is None and inf.access_restricted(refused)
+
+
+def test_a_refused_notification_falls_back_and_says_why(monkeypatch, capsys):
+    commands = []
+
+    def run(command, **kw):
+        commands.append(os.path.basename(command[0]))
+        failed = commands[-1] == "terminal-notifier"
+        return type("R", (), {"returncode": 3 if failed else 0, "stderr": "",
+                              "stdout": "Notifications are turned off" if failed else ""})()
+
+    monkeypatch.setattr(inf.sys, "platform", "darwin")
+    monkeypatch.setattr(inf.shutil, "which", lambda name: "/opt/bin/terminal-notifier")
+    monkeypatch.setattr(inf.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(inf.subprocess, "run", run)
+    inf.notify("Sign-in needed")
+    assert commands == ["terminal-notifier", "osascript"]
+    assert "Notifications are turned off" in capsys.readouterr().err
 
 
 def test_browse_tab_handoff_parses_outcome_on_nonzero_exit(monkeypatch):
@@ -178,13 +288,13 @@ def test_hold_for_user_notifies_and_rechecks_after_handoff_timeout(monkeypatch):
     alerts = []
     monkeypatch.setattr(inf, "needs_user", lambda t: next(states))
     monkeypatch.setattr(tab, "js_soft", lambda code, timeout=90: "https://idp.bbk.ac.uk/sso")
-    monkeypatch.setattr(inf, "notify", lambda msg, **kw: alerts.append((msg, kw)))
+    monkeypatch.setattr(inf, "notify", lambda msg, **kw: alerts.append(msg))
     monkeypatch.setattr(tab, "handoff", lambda msg, timeout=300: "timeout")
     monkeypatch.setattr(inf.time, "sleep", lambda s: None)
 
     logs = []
     assert inf.hold_for_user(tab, 120, logs.append, "10.1/x") is True
-    assert len(alerts) == 1 and alerts[0][1].get("activate_chrome") is True
+    assert len(alerts) == 1
 
 
 def test_manual_attempt_captures_pdf_from_popup_tab_in_group(monkeypatch):
@@ -211,3 +321,66 @@ def test_manual_attempt_captures_pdf_from_popup_tab_in_group(monkeypatch):
     assert ok is True
     assert len(alerts) == 1
     assert saved == [b"%PDF-1.7\nfrom-popup"]
+
+
+# --- interactive: what counts as already held, and the argument checks -------
+
+PDF = b"%PDF-" + b"x" * 30_000
+RECORD = {"title": "A Title", "pages": "1-9"}
+
+
+@pytest.fixture
+def identity(monkeypatch):
+    """The identity check, answering from what the file holds."""
+    import download_paper as dp
+    monkeypatch.setattr(dp, "verify_identity", lambda path, *a: type(
+        "V", (), {"ok": open(path, "rb").read() == PDF, "state": "s", "reason": "r"})())
+    return dp
+
+
+def test_a_saved_file_is_rechecked_not_trusted(identity, tmp_path):
+    out = tmp_path / "a.pdf"
+    out.write_bytes(b"%PDF-another paper" + b"y" * 30_000)
+    assert not inf.already_held("10.1/x", out, RECORD)
+    out.write_bytes(PDF)
+    assert inf.already_held("10.1/x", out, RECORD)
+
+
+def test_a_cached_copy_saves_the_fetch(identity, monkeypatch, tmp_path):
+    dp = identity
+    monkeypatch.setattr(dp, "validate_pdf", lambda path: os.path.exists(path))
+    os.makedirs(dp.DEFAULT_CACHE_DIR)
+    with open(dp.doi_to_cache_path("10.1/x", dp.DEFAULT_CACHE_DIR), "wb") as f:
+        f.write(PDF)
+    out = tmp_path / "a.pdf"
+    assert inf.already_held("10.1/x", out, RECORD) and out.read_bytes() == PDF
+
+
+def run_cli(monkeypatch, *argv):
+    import download_paper as dp
+    monkeypatch.setattr(dp, "crossref_metadata", lambda doi: {})
+    monkeypatch.setattr(inf, "open_tab", lambda: pytest.fail("Chrome must not be touched"))
+    monkeypatch.setattr(sys, "argv", ["institutional_fetch.py", *argv])
+    with pytest.raises(SystemExit) as stop:
+        inf.main()
+    return stop.value.code
+
+
+def test_held_papers_need_no_browser(identity, monkeypatch, tmp_path):
+    (tmp_path / "10.1_x.pdf").write_bytes(PDF)
+    assert run_cli(monkeypatch, "interactive", "--doi", "10.1/x", "--out", str(tmp_path)) == 0
+
+
+def test_interactive_batches_are_capped_and_take_one_title(monkeypatch, tmp_path):
+    dois = tmp_path / "dois.txt"
+    dois.write_text("\n".join(f"10.1000/p{i}" for i in range(31)))
+    assert "More than 30" in run_cli(monkeypatch, "interactive", "--doi-file", str(dois))
+    assert "one DOI" in run_cli(monkeypatch, "interactive", "--doi-file", str(dois), "--title", "T")
+
+
+def test_crossrefs_title_wins_over_the_given_one(monkeypatch):
+    import download_paper as dp
+    monkeypatch.setattr(dp, "crossref_metadata", lambda doi: {"title": "Real", "pages": "1-2"})
+    assert inf.identity_record("10.1/x", "Given") == {"title": "Real", "pages": "1-2"}
+    monkeypatch.setattr(dp, "crossref_metadata", lambda doi: {})
+    assert inf.identity_record("10.1/x", "Given")["title"] == "Given"

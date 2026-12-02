@@ -6,6 +6,7 @@ Run with:
 """
 
 import os
+import re
 import sys
 
 import pytest
@@ -249,17 +250,11 @@ class FakeTab:
     def __exit__(self, *exc):
         return False
 
-    def javascript_allowed(self):
-        return True
-
 
 @pytest.fixture
 def browser(monkeypatch):
-    """A Chrome that is running, serves canned bytes, and records the walk."""
-    monkeypatch.setattr(dp.sys, "platform", "darwin")
-    monkeypatch.setattr(dp.chrome, "browse_connected", lambda: False)
-    monkeypatch.setattr(dp.chrome, "chrome_running", lambda: True)
-    monkeypatch.setattr(dp.chrome, "open_tab", lambda prefer_browse=None: FakeTab())
+    """A connected Chrome that serves canned bytes, and records the walk."""
+    monkeypatch.setattr(dp.chrome, "open_tab", FakeTab)
     monkeypatch.setattr(dp.chrome, "pdf_urls", lambda doi: [PUBLISHER_URL])
     monkeypatch.setattr(dp.chrome, "landing_pdf_urls", lambda tab, doi: [])
     seen = []
@@ -310,12 +305,9 @@ def test_chrome_refuses_a_truncated_preview(browser, monkeypatch, tmp_path):
     assert not os.path.exists(tmp)
 
 
-def test_step_is_skipped_when_chrome_is_not_running(monkeypatch, tmp_path):
-    monkeypatch.setattr(dp.sys, "platform", "darwin")
+def test_step_is_skipped_when_browse_is_not_connected(monkeypatch, tmp_path):
     monkeypatch.setattr(dp.chrome, "browse_connected", lambda: False)
-    monkeypatch.setattr(dp.chrome, "chrome_running", lambda: False)
-    monkeypatch.setattr(dp.chrome, "open_tab",
-                        lambda **kw: pytest.fail("Chrome must not be touched"))
+    monkeypatch.setattr(dp.chrome, "BrowseTab", lambda: pytest.fail("Chrome must not be touched"))
 
     assert dp.browser_download("10.1/x", [], str(tmp_path / "part.pdf"),
                                "A Title", "1-9", "") is None
@@ -576,164 +568,6 @@ def test_load_key_file_reads_comments_and_values(monkeypatch, tmp_path):
     assert loaded["WILEY_TDM_TOKEN"] == "abc" and loaded["SPRINGER_OA_API_KEY"] == "def"
 
 
-# --- The Chrome worker window, with osascript mocked -------------------------
-
-CHROME_MAIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-
-
-@pytest.fixture
-def osa(monkeypatch, tmp_path):
-    """Script osascript's answers; record scripts; never touch a real Chrome."""
-    state = {"scripts": [], "answers": lambda script: ("", "")}
-
-    def fake_osa(script, timeout=90):
-        state["scripts"].append(script)
-        return state["answers"](script)
-
-    monkeypatch.setattr(dp.chrome, "_osa", fake_osa)
-    monkeypatch.setattr(dp.chrome, "WORKER_LOCK", tmp_path / "chrome_worker.lock")
-    monkeypatch.setattr(dp.chrome.time, "sleep", lambda s: None)
-    return state
-
-
-def made_stamp(tmp_path, age=0):
-    import time
-    (tmp_path / "chrome_worker.made").write_text(str(time.time() - age))
-
-
-def windows_made(osa):
-    return [s for s in osa["scripts"] if "make new window" in s]
-
-
-def test_worker_window_is_reused(osa, tmp_path):
-    osa["answers"] = lambda s: ("42", "") if "repeat with w" in s else ("", "")
-    assert dp.chrome.worker_window() == "42"
-    assert not windows_made(osa)
-
-
-def test_a_recent_stamp_blocks_a_second_window(osa, tmp_path):
-    made_stamp(tmp_path)
-    osa["answers"] = lambda s: ("3", "") if "count of windows" in s else ("", "")
-
-    with pytest.raises(dp.chrome.ChromeError, match="last hour"):
-        dp.chrome.worker_window()
-
-    assert not windows_made(osa)
-
-
-def test_an_old_stamp_allows_one_new_window(osa, tmp_path):
-    made_stamp(tmp_path, age=7200)
-    made = []
-
-    def answers(s):
-        if "make new window" in s:
-            made.append(s)
-        if "repeat with w" in s:
-            return ("7", "") if made else ("", "")
-        return ("3", "") if "count of windows" in s else ("", "")
-
-    osa["answers"] = answers
-
-    assert dp.chrome.worker_window() == "7"
-    assert len(windows_made(osa)) == 1
-    assert any("set minimized of window id 7 to true" in s for s in osa["scripts"])
-
-
-def test_no_window_is_made_when_chrome_has_none(osa, tmp_path):
-    osa["answers"] = lambda s: ("0", "") if "count of windows" in s else ("", "")
-    with pytest.raises(dp.chrome.ChromeError, match="no window"):
-        dp.chrome.worker_window()
-    assert not windows_made(osa)
-
-
-def test_work_tab_is_reused(osa, tmp_path):
-    def answers(s):
-        if "repeat with w" in s:
-            return ("42", "")
-        if "count of tabs" in s:
-            return ("2", "")
-        return ("99", "") if "id of tab 2" in s else ("OK", "")
-
-    osa["answers"] = answers
-
-    with dp.chrome.ChromeTab() as tab:
-        assert tab.id == "99"
-    assert not [s for s in osa["scripts"] if "make new tab" in s]
-
-
-def test_lost_tab_is_retried_then_raises(osa):
-    osa["answers"] = lambda s: ("NOTAB", "")
-    tab = dp.chrome.ChromeTab()
-    tab.id = "99"
-
-    with pytest.raises(dp.chrome.ChromeError, match="work tab"):
-        tab.js("1+1")
-
-    assert len(osa["scripts"]) == 8
-
-
-def test_tab_is_addressed_by_id(osa):
-    osa["answers"] = lambda s: ("2", "")
-    tab = dp.chrome.ChromeTab()
-    tab.id = "99"
-    assert tab.js("1+1") == "2"
-    assert "tab id 99 of w" in osa["scripts"][0]
-
-
-def test_nav_stays_inside_the_page(osa):
-    osa["answers"] = lambda s: ("1", "")
-    tab = dp.chrome.ChromeTab()
-    tab.id = "99"
-    tab.nav("https://a.org/x'y")
-    assert "location.href" in osa["scripts"][0] and "a.org/x\\\\'y" in osa["scripts"][0]
-    assert not [s for s in osa["scripts"] if "set URL" in s]
-
-
-def test_nav_leaves_an_error_page_with_set_url_and_reminimises(osa):
-    osa["answers"] = lambda s: (("", "JS error") if "location.href" in s
-                                else ("42", "") if "get URL of every tab" in s else ("OK", ""))
-    tab = dp.chrome.ChromeTab()
-    tab.id = "99"
-    tab.nav("https://a.org/x")
-    assert any("set URL of tt" in s for s in osa["scripts"])
-    assert any("set minimized of window id 42" in s for s in osa["scripts"])
-
-
-@pytest.mark.parametrize("err, allowed", [
-    ("Executing JavaScript through AppleScript is turned off.", False),
-])
-def test_javascript_refused_only_on_turned_off(osa, err, allowed):
-    osa["answers"] = lambda s: ("", err)
-    tab = dp.chrome.ChromeTab()
-    tab.id = "99"
-    assert tab.javascript_allowed() is allowed
-
-
-def test_other_javascript_errors_raise(osa):
-    osa["answers"] = lambda s: ("", "Chrome got an error: busy")
-    tab = dp.chrome.ChromeTab()
-    tab.id = "99"
-    with pytest.raises(dp.chrome.ChromeError, match="busy"):
-        tab.javascript_allowed()
-
-
-def test_extra_chrome_instances_ignores_the_users_chrome_and_helpers(monkeypatch):
-    ps = (f"  100 {CHROME_MAIN}\n"
-          f"  200 {CHROME_MAIN} --user-data-dir=/tmp/pw --remote-debugging-pipe\n"
-          "  300 /Applications/Google Chrome.app/Contents/Frameworks/Helper --type=renderer\n"
-          "  400 /Users/x/Library/Caches/ms-playwright/chromium/Chromium --no-sandbox\n")
-    monkeypatch.setattr(dp.chrome.subprocess, "run",
-                        lambda *a, **k: type("R", (), {"stdout": ps})())
-    assert dp.chrome.extra_chrome_instances() == ["200"]
-
-
-def test_wait_for_one_chrome_gives_up(monkeypatch):
-    monkeypatch.setattr(dp.chrome, "extra_chrome_instances", lambda: ["200"])
-    monkeypatch.setattr(dp.chrome.time, "sleep", lambda s: None)
-    with pytest.raises(dp.chrome.ChromeError, match="another Google Chrome"):
-        dp.chrome.wait_for_one_chrome(timeout=-1)
-
-
 def test_doi_org_supplies_metadata_when_crossref_fails(monkeypatch):
     import json as _json
     csl = {"title": "A Title", "subtitle": ["Its Subtitle"], "author": [{"family": "Doe"}],
@@ -750,3 +584,10 @@ def test_doi_org_supplies_metadata_when_crossref_fails(monkeypatch):
     assert meta["title"] == "A Title"
     assert meta["search_title"] == "A Title: Its Subtitle"
     assert meta["authors"] == ["Doe"] and meta["pages"] == "1-9"
+
+
+def test_fetchpdf_pin_is_the_same_in_every_script():
+    here = os.path.dirname(os.path.abspath(__file__))
+    pins = {re.search(r"fetchpdf @ \S+?@(\w+)", open(os.path.join(here, name)).read()).group(1)
+            for name in ("download_paper.py", "institutional_fetch.py", "harvest_pdfs.py")}
+    assert len(pins) == 1

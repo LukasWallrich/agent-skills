@@ -29,9 +29,8 @@ The download steps:
   B. Google Scholar via SerpAPI, when steps A and W found nothing and
      a SerpAPI key is available. Each PDF link is downloaded and accepted only if
      fetchpdf's identity check says it is the requested paper.
-  C. The user's running, signed-in Chrome (macOS), when the steps above found
-     nothing. One tab of a minimised worker window walks the Scholar links plain
-     HTTP could not fetch, then the publisher's own PDF URLs, then EBSCOhost.
+  C. The user's running, signed-in Chrome, through OpenCode `browse`, when the steps
+     above found nothing. One background tab walks the Scholar links plain HTTP could not fetch, then the publisher's own PDF URLs, then EBSCOhost.
      `--no-browser` skips it.
 
 On success: prints the absolute path to the PDF on stdout, exits 0.
@@ -594,11 +593,6 @@ def web_download(doi, title, tmp_path, pages, cache_dir):
 # Step C: the user's signed-in Chrome
 # =============================================================================
 
-JS_MENU_HINT = ("Chrome refuses JavaScript from Apple Events. Turn it on once under "
-                "View ▸ Developer ▸ Allow JavaScript from Apple Events, "
-                "then re-run. Skipping the Chrome step.")
-
-
 def browser_candidates(tab, doi, blocked_links):
     """Yield (url, source) PDF candidates for the browser walk, in try order.
 
@@ -639,19 +633,8 @@ def accept_bytes(data, tmp_path, doi, title, pages, label):
 
 def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile):
     """Walk the browser candidates in a background Chrome tab. Returns the URL kept."""
-    use_browse = chrome.browse_connected()
-    if sys.platform != "darwin" and not use_browse:
-        log("The Chrome step needs OpenCode browse or macOS Chrome, skipping")
-        return None
-    if not use_browse and not chrome.chrome_running():
-        log("Google Chrome is not running, skipping the Chrome step")
-        return None
-
     try:
-        with chrome.open_tab(prefer_browse=use_browse) as tab:
-            if not tab.javascript_allowed():
-                log(JS_MENU_HINT)
-                return None
+        with chrome.open_tab() as tab:
             for url, source in browser_candidates(tab, doi, blocked_links):
                 log(f"  Chrome candidate ({source}): {url}")
                 if accept_bytes(chrome.nav_then_fetch(tab, url), tmp_path,
@@ -665,7 +648,7 @@ def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile):
             else:
                 log("  INSTITUTION_EBSCO_PROFILE is not set, skipping the EBSCO candidate")
     except chrome.ChromeError as e:
-        log(f"  Chrome step stopped: {e}")
+        log(f"  Chrome step skipped or stopped: {e}")
     return None
 
 

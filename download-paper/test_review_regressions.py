@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import chrome_cdp_download as cdp
 import download_paper as dp
 import harvest_pdfs as hp
 import seed_shared_cache as seed
@@ -157,11 +156,12 @@ def test_failed_upload_does_not_expose_its_temporary_credential(tmp_path, monkey
     assert "PRIVATE" not in str(error.value) and removed == ["ATTA2345"]
 
 
-def test_local_cache_copy_failure_does_not_discard_a_cdp_download(tmp_path, monkeypatch):
+def test_local_cache_copy_failure_does_not_discard_a_browser_download(tmp_path, monkeypatch):
+    import institutional_fetch as inst
     out = tmp_path / "downloaded.pdf"
     out.write_bytes(PDF)
-    monkeypatch.setattr(cdp.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(OSError("cache full")))
-    cdp.keep_shared(DOI, out, "chrome-cdp")
+    monkeypatch.setattr(inst.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(OSError("cache full")))
+    inst.keep_shared(DOI, out, "chrome-interactive")
     assert out.read_bytes() == PDF
 
 
@@ -174,8 +174,8 @@ def test_institutional_output_is_replaced_only_after_verification(tmp_path, monk
         assert out.read_bytes() == b"original PDF"
         assert Path(path).read_bytes() == PDF
         return Ok if ok else Wrong
-    monkeypatch.setattr(inst, "_identity", lambda: (lambda doi: {}, verify))
-    assert inst.save_verified(PDF, DOI, out) == ok
+    monkeypatch.setattr(dp, "verify_identity", verify)
+    assert inst.save_verified(PDF, DOI, out, {"title": None, "pages": None}) == ok
     assert out.read_bytes() == (PDF if ok else b"original PDF")
     assert not list(tmp_path.glob("part-*"))
 

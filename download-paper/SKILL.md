@@ -1,7 +1,7 @@
 ---
 name: download-paper
 description: Download and verify academic PDFs by DOI, reuse Zotero and private caches, and add individually requested papers to Zotero. Use when a paper's content is needed or a scholarly claim must be checked. Supports open-access and entitled browser routes.
-allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(*chrome_cdp_download.py*), Bash(pdftotext*), Bash(browse*), Bash(osascript*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), t3-code_preview_*, mcp__browse__*
+allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(pdftotext*), Bash(browse*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), mcp__browse__*
 ---
 
 # Download & Verify Academic Papers
@@ -45,7 +45,7 @@ Sources, in order:
    failure only means this step found nothing, and the walk carries on. Searches are spaced
    ≥ 1.5 s apart across runs, and non-empty results are cached for a week.
 7. Google Scholar via SerpAPI
-8. The user's running, signed-in Chrome — one worker tab walks the Scholar links plain
+8. The user's running, signed-in Chrome — one background tab walks the Scholar links plain
    HTTP could not fetch, then the publisher's own PDF URLs (canonical URL by DOI prefix,
    `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then EBSCOhost
 
@@ -54,15 +54,13 @@ different paper, or a publisher preview of only the first page, is discarded and
 moves on to the next candidate. When a plausible PDF fails the automated identity check,
 follow [the verification steps below](#verify-pdf-identity) before treating it as a miss.
 
-**What the Chrome step needs** (it logs one line and skips when any of these is missing):
+**What the Chrome step needs** (it logs one line and skips when `browse` is missing):
 
-- **Preferred (OpenCode `browse`)**: `browse` installed and paired to your running `Default` Chrome signed in to the publisher or EBSCO. Opens a dedicated background tab with zero focus steal, works alongside other Chrome instances, and uses in-page `handoff` cards in `interactive` mode. Set `DOWNLOAD_PAPER_BACKEND=applescript` to force the legacy path.
-- **macOS AppleScript fallback** (when `browse` is absent or disconnected): Google Chrome already running with at least one window open, no second `Google Chrome.app` instance running, and *View ▸ Developer ▸ Allow JavaScript from Apple Events* switched on once.
+- OpenCode `browse`, installed and paired to the running `Default` Chrome, signed in to the
+  publisher or EBSCO. Each run opens its own background tab and closes it on exit. `browse` is
+  the only way this skill uses Chrome: never copy a profile, export cookies or drive Chrome
+  with AppleScript. If `browse status` shows no connection, tell the user and stop.
 - `INSTITUTION_EBSCO_PROFILE` set to the library's EBSCO cluster id, for the EBSCO candidate
-
-When falling back to AppleScript, the step works in one tab of its own minimised Chrome
-window (`about:blank#download-paper-worker`) and queues runs on a lock. Under `browse`,
-each run gets its own background tab and closes it on exit.
 
 Options:
 
@@ -185,7 +183,7 @@ pandoc -f jats -t plain --standalone "$XML"     # the reference list is in the X
 **Elsevier** (`ELSEVIER_API_KEY`) runs inside fetchpdf. From this network it seems to return only
 first-page PDFs and abstract XML (unconfirmed), which the identity check refuses as truncated.
 
-## Step 1b: Bot-blocked but free — three automated routes
+## Step 1b: Bot-blocked but free — two automated routes
 
 When Step 1 fails, first ask whether the paper is actually free: OpenAlex (`api.openalex.org/works/doi:...`,
 `oa_status`, `locations`) or a "Free access" marker on the landing page. A 403 on a free
@@ -210,22 +208,6 @@ The availability API answers HTTP 429 under sustained use, and its body then say
 the URL. Space requests a few seconds apart, back off on a 429, and count that URL as unchecked,
 never as "no snapshot". A bulk script that hid these errors reported a false "0 of 87".
 
-### Collaborative browser (T3 `preview_*` tools)
-
-This is an ordinary browser session, which some publishers serve when they refuse curl and
-headless Playwright. Sage loads in seconds; OUP's browser check loops forever, so don't grind
-that one. Recipe:
-
-1. `preview_navigate` to the article landing page (same origin as the PDF).
-2. `preview_evaluate`: same-origin `fetch(pdfUrl, {credentials:'include'})` →
-   `URL.createObjectURL(new Blob(...))` → `<a download>` click.
-3. `preview_status` → `downloads[]` → copy the local `path` on the host and [verify the PDF](#verify-pdf-identity).
-
-Two dead ends, verified the hard way — the download-manager click is the only practical
-byte exfil: the renderer cannot reach loopback (`fetch` to `http://127.0.0.1:<port>` fails
-`net::ERR_FAILED` even with correct CORS/PNA headers on the relay), and `preview_evaluate`
-returns at most ~60 KB per call, so slicing anything bigger than a page is hopeless.
-
 ### PMC full text without the PMC website
 
 `pmc.ncbi.nlm.nih.gov` reCAPTCHA-blocks datacenter IPs even in a real browser; Europe PMC's
@@ -240,96 +222,49 @@ pandoc -f jats -t html5 --standalone --metadata title="..." paper.xml -o paper.h
 Pandoc's JATS reader silently drops the back matter — append the `<ref-list>` from the XML
 yourself.
 
-## Step 1c: Paywalled PDFs — one command, no exclusive Chrome
+## Step 1c: Paywalled PDFs — the user's own Chrome, waiting for them
 
-When the paper is not free and the Chrome step in Step 1 stalls or is skipped, use this. It
-needs Chrome or Chromium with a signed-in profile, and a display. Exit code 2 means this machine
-lacks one of those, so go to Step 3. It has been run on macOS only; the Linux lookup
-(`google-chrome`, `chromium`) is untested, and Windows is not supported. `--chrome` and
-`--profile-root` point it at a browser elsewhere.
-
-```bash
-$SKILL_DIR/chrome_cdp_download.py --doi "10.1016/j.lindif.2026.102967" --out ./pdfs
-```
-
-Why this beats the osascript route on macOS: Apple Events reach only the newest
-`Google Chrome.app` instance, so one Playwright-launched Chrome anywhere on the machine
-blocks it. This script instead copies `Local State` + `Default/Cookies` into a throwaway
-`--user-data-dir`, launches that as its own offscreen instance with `--remote-debugging-port`,
-and drives it with Playwright over CDP. Chrome itself decrypts the cookies (Chrome 127+
-jar values cannot be decrypted in Python) and the user's window is untouched.
-
-It does not run alongside the osascript route: while it runs, its Chrome is the newest
-instance, so Step 1's Chrome step and `institutional_fetch.py` cannot reach the user's
-Chrome. Do not start them at the same time.
-
-How it gets in: the **OpenAthens redirector** is a universal institutional switch —
-
-```
-https://go.openathens.net/redirector/<institution-domain>?url=<article-or-doi-url>
-```
-
-If your institution uses OpenAthens, set `INSTITUTION_OPENATHENS_DOMAIN` (e.g. `example.ac.uk`)
-or pass `--institution`. One hop
-authenticates the session on the publisher domain; no per-publisher *Access through your
-institution* dialog. Institutional access through it is confirmed on Elsevier only, and is
-**subject to the institution's entitlement**, which is the real limit (see Step 3b). Without OpenAthens, leave it unset: the script then goes to the publisher
-directly, which helps only where the copied profile already holds that publisher's session.
-
-How it gets the bytes: navigate to the PDF URL and read the PDF viewer's own response
-(`page.on('response')` → `response.body()`), or the download event. Do **not** use
-`ctx.request.get` or same-origin `fetch` for publisher PDFs — publishers often answer them
-with a 403 or an HTML check page even with valid cookies.
-
-Every PDF goes through the same identity check as Step 1, against the Crossref title. A
-DOI that is not in Crossref needs `--title`, which works with a single `--doi` only.
-
-**Batches stop at 30 publisher fetches per run** (`--max-fetches`). Library licences often
-prohibit systematic downloading, and a publisher can respond by blocking the institution, so
-report the cap to the user rather than raising it or looping to get round it. PDFs already in
-`--out` are re-checked and do not count.
-
-A failed DOI's log says whether it stopped at a sign-in page (the Chrome session is missing
-or expired) or reached the publisher with no PDF (likely no entitlement).
-
-Options: `--doi-file dois.txt`, `--profile "Profile 1"`, `--springer-wayf`,
-`--institution-name`, `--keep-profile`. `--no-verify` skips the identity check, so its
-output needs a hand check. Exit 0 only if every DOI produced a file.
-
-### Interactive: the user's own Chrome, waiting for them
-
-For papers the routes above miss, or when sign-ins and bot checks need a person (macOS):
+For papers Step 1 misses, or when sign-ins and bot checks need a person:
 
 ```bash
 $SKILL_DIR/institutional_fetch.py interactive --doi-file failed.txt --out ./pdfs [--sep=--] [--wait 300]
 ```
 
-It drives your running Chrome profile via OpenCode `browse` (falling back to macOS Apple
-Events in a minimised worker window when `browse` is absent), so sign-ins persist there.
-Sources run as passes over the whole batch, because OpenAthens holds one institution's
-session at a time: the publisher via `INSTITUTION_OPENATHENS_DOMAIN`, then EBSCOhost
-(`INSTITUTION_EBSCO_PROFILE`, reached through that institution's redirector), then the
-publisher via each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated), then
-the user. APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
+Tell the user before it starts, and run it in the background. It drives the running Chrome
+through `browse`, so sign-ins persist there. Sources run as passes over the whole batch,
+because OpenAthens holds one institution's session at a time:
 
-Under `browse`, self-clearing bot checks get a short grace poll before alerting; when human
-action is needed, the script posts a macOS notification (`brew install terminal-notifier`)
-and shows an in-page **Continue** handoff card on the background tab. In the last pass the
-tab opens on `INSTITUTION_OPENURL` (a catalogue OpenURL resolver with `{doi}`) or the DOI,
-and after **Continue** the script inspects every tab in the run's tab group (including
-`target="_blank"` popups) and saves the first PDF that passes the identity check. Under the
-AppleScript fallback, the worker window comes to the front and polls every tab in that
-window. Run `interactive` in the background and tell the user before it starts.
+1. the publisher, through `INSTITUTION_OPENATHENS_DOMAIN`
+2. EBSCOhost (`INSTITUTION_EBSCO_PROFILE`), reached through that institution
+3. the publisher, through each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated),
+   which can need a sign-in of its own
+4. the user
 
-### Springer's own picker (only if entitled)
+APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
 
-`wayf.springernature.com/?redirect_uri=<article>` needs real Playwright clicks:
-`#autocomplete-input` → type the institution name → click
-`.eds-c-autocomplete__item >> nth=0` → `#institution-submit`. `.click()` on the item with a
-plain JS `element.click()` does nothing; use Playwright's click. After it lands, a page
-still showing *Buy article* means the institution has no entitlement for that journal —
-stop, it is not a flow bug. `--springer-wayf` does this with `INSTITUTION_NAME` or
-`--institution-name`.
+Institutional access uses the OpenAthens redirector, one hop for any publisher and subject to
+the institution's entitlement (see Step 3b):
+
+```
+https://go.openathens.net/redirector/<institution-domain>?url=<article-or-doi-url>
+```
+
+If OpenAthens says the institution has restricted the resource, the run logs it and moves on;
+signing in would not help.
+
+Self-clearing bot checks get a short grace poll. When a person is needed, the script posts a
+macOS notification and shows an in-page **Continue** card on the background tab. If it logs
+`notification failed`, tell the user about the card yourself. In the last pass the tab opens on
+`INSTITUTION_OPENURL` (a catalogue OpenURL resolver with `{doi}`) or the DOI, and after
+**Continue** the script inspects every tab in the run's tab group (including `target="_blank"`
+popups) and saves the first PDF that passes the identity check.
+
+Files in `--out`, the local cache, Zotero and R2 are checked first and need no browser. A DOI
+with no Crossref title may need `--title`, which works with a single `--doi` only.
+
+**Batches stop at 30 DOIs.** Library licences often prohibit systematic downloading, and a
+publisher can respond by blocking the institution, so report the cap to the user rather than
+looping to get round it.
 
 ## Step 2: Read the downloaded PDF
 
@@ -354,13 +289,9 @@ paywalled papers and truly unreachable copies), in the order worth trying.
 
 ### 3a: Get the institution's session into Chrome
 
-`chrome_cdp_download.py` needs no per-publisher sign-in: the OpenAthens redirector above
-authenticates any publisher domain in one hop, provided Chrome is signed in to OpenAthens
-at all. If its log reports a sign-in page, ask the user to sign in to OpenAthens in Chrome.
-
-Step 1's Chrome step does not use the redirector, and sessions the script opens stay in its
-throwaway copy. For that step, one login still covers one publisher: ask the user to open
-the `[publisher page]` URL, click *Access through your institution* and say when they are
+`interactive` (Step 1c) signs in through OpenAthens and waits for the user. Step 1's Chrome step
+does not use the redirector: for that step, one login covers one publisher, so ask the user to
+open the `[publisher page]` URL, click *Access through your institution* and say when they are
 through; then re-run Step 1 with `--force`.
 
 If a DOI still lands on "Buy article" / "Pay-per-view" after signing in, the institution
@@ -380,9 +311,6 @@ than retrying flows. Patterns from one batch of 93 at one UK institution; yours 
   full text is not.
 - **Cambridge (10.1017)**, **OUP handbook chapters (10.1093/oxfordhb, 10.1093/oso)**:
   abstract-only for non-subscribed titles.
-
-`requests` + the exported cookie jar is **not** a fallback: SAGE, Wiley and T&F answer 403
-with an HTML check page even with valid session cookies. Keep the download in the browser.
 
 ### 3c: Read the paper off the page
 
@@ -405,27 +333,20 @@ JS
 
 Always close any tab you opened (`page.close()` or `browse tabs close --tab <id>`).
 
-### 3d: Run one route on its own
+### 3d: Run EBSCO on its own
 
-`institutional_fetch.py` holds the Chrome layer Step 1 uses, and its CLI runs a single
-route against one DOI — useful for debugging a route or for the cookie-jar route, which
-Step 1 does not use.
+`institutional_fetch.py` holds the Chrome layer Step 1 uses. For one DOI, its CLI runs the EBSCO
+route only:
 
 ```bash
-$SKILL_DIR/institutional_fetch.py --doi "10.1037/edu0000827" --ebsco 2>/tmp/inst.log
-$SKILL_DIR/institutional_fetch.py --doi "..." --ebsco --all-db   # beyond PsycInfo
-$SKILL_DIR/institutional_fetch.py export-cookies                 # once, after logging in
-$SKILL_DIR/institutional_fetch.py --doi "10.1080/..." 2>/tmp/inst.log   # cookie-jar route
+$SKILL_DIR/institutional_fetch.py --doi "10.1037/edu0000827" 2>/tmp/inst.log
+$SKILL_DIR/institutional_fetch.py --doi "..." --all-db   # beyond PsycInfo
 ```
 
 Success prints the verified PDF's path on stdout (same contract as `download_paper.py`).
 
 ### Critical gotchas (learned the hard way)
 
-- **Apple Events only reach the newest `Google Chrome.app`.** One Playwright-launched Chrome
-  anywhere on the machine makes `institutional_fetch.py` wait (now capped at 2 minutes,
-  with an error naming `chrome_cdp_download.py`) even though the real profile is idle.
-  Use the CDP route rather than hunting for the offending process.
 - **Browser and archive downloads need an identity check.** Confirm the PDF signature,
   check for truncation and follow [Verify PDF identity](#verify-pdf-identity).
   The scripted check already inspects the front pages and guards against false positives
@@ -437,14 +358,14 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
   the asset host (`pdf.sciencedirectassets.com`, silverchair, `content.ebscohost.com`) is
   same-origin once the tab is on it. The wait also covers publishers' browser-check pages,
   which finish on their own in a normal browser and never under curl.
-- **Chrome's PDF viewer cannot return a Promise to AppleScript.** The in-page fetch parks
-  its base64 on `window.__pdf`; a poll collects it and reads it back in 800k-character
-  chunks. A plain `return await fetch(...)` yields an empty string with no error.
-- **Chrome's AppleScript tab `id` compares as a string.** `if (id of tt as string) is "…"`
-  matches; a numeric `=` matches nothing and every command silently does nothing.
+- **`browse` can fail to save a PDF it fetched.** The log then says so, and it is not "no PDF".
+  The relay keeps the temp folder of whatever started it, which can be a deleted agent-run
+  folder; the skill writes to a private absolute folder instead. Do not restart the relay
+  without asking: other agents use it.
 - **`Content-Disposition: attachment` URLs never reach the viewer.** Chrome drops the file
-  in `~/Downloads` and the tab stays put, so the wait times out. Prefer the inline PDF URL
-  of a pair (`/doi/pdf/…` over `/doi/pdfdirect/…?download=true`).
+  in `~/Downloads` and the tab stays put. The skill then fetches the URL from the article page,
+  which works only on the same host. Prefer inline PDF URLs, such as Wiley's `/doi/pdfdirect/…`
+  without `?download=true` (`/doi/pdf/…` opens an HTML viewer).
 - **EBSCO PDF viewer stalls.** If the viewer stays on “Loading…” or a signed transfer
   returns HTTP 200 and then times out, inspect the viewer's observed
   `/api/researcher-edge-aggregator/v1/records/<id>/fulltext/pdf` request in the signed-in
@@ -458,9 +379,6 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
   can occur while EBSCO has a hosted PDF. Check the download endpoint and the record's
   access options. Record a publisher link-out when the record shows “Linked Full Text”
   with only an external link.
-- **Domain-aware cookies.** A real browser holds thousands of cookies. Sending all of them to
-  one host returns **`400 Request Header Or Cookie Too Large`**. The cookie-jar route builds
-  a per-domain `RequestsCookieJar` so requests sends only the target host's cookies.
 - **Off-campus IP gating is real.** Even in a logged-in real Chrome, SAGE / Wiley / T&F / OUP
   / IOS / Springer / BMJ direct routes are frequently campus-IP-gated. EBSCO is not. Keep a
   VPN / on-campus batch list rather than retrying.
@@ -477,10 +395,10 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
   `research.ebsco.com/c/<cluster>/...` URL Chrome lands on after an institutional login.
   Enables the EBSCO candidate in the Chrome step.
 - `INSTITUTION_OPENATHENS_DOMAIN` — the OpenAthens redirector slug, e.g. `example.ac.uk`
-  (not the publisher URL). Enables `chrome_cdp_download.py`'s one-hop institutional
-  access on every publisher domain. `--institution` overrides it.
-- `INSTITUTION_NAME` — the institution's display name for Springer's WAYF picker
-  (e.g. `Example University`); only used with `--springer-wayf`. `--institution-name` overrides it.
+  (not the publisher URL), for `interactive`. Without it, `interactive` goes to the publisher directly.
+- `INSTITUTION_OPENATHENS_EXTRA` — further OpenAthens slugs, comma-separated, tried after EBSCO.
+- `INSTITUTION_OPENURL` — the library catalogue's OpenURL resolver, with `{doi}` in it, for
+  `interactive`'s last pass.
 - `WILEY_TDM_TOKEN`, `SPRINGER_OA_API_KEY` — enable the publisher APIs. `SPRINGER_META_API_KEY`
   gives metadata only, and this skill does not use it.
 - `CORE_API_KEY`, `ELSEVIER_API_KEY`, `OPENALEX_API_KEY` — optional; passed to fetchpdf's
@@ -493,10 +411,9 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
 Every machine has one local cache, `~/.claude/cache/pdfs/`, named by the MD5 of the lowercase DOI.
 Each verified PDF and Springer XML also goes to a private R2 bucket under `paper-cache/`, with
 the same file name and the route it came from as metadata, so any device can reuse it.
-`chrome_cdp_download.py` checks the local cache, Zotero and R2 before launching Chrome,
-and stores verified browser downloads in both caches. With `--no-verify` it neither restores
-nor shares cached files. `institutional_fetch.py` runs the requested browser route directly,
-writes verified output to the local cache by default (or `--out`), and shares it in R2.
+`institutional_fetch.py interactive` checks `--out`, the local cache, Zotero and R2 before using
+Chrome, and stores verified downloads in both caches. Its one-DOI form goes straight to EBSCO,
+writes to the local cache by default (or `--out`), and shares the file in R2.
 Use `download_paper.py --force` to bypass cached copies and replace the shared copy.
 Legacy PDF cache names are migrated to the lowercase key on first use when the DOI's original
 case is supplied. Existing local cache entries are trusted; copies restored from Zotero or R2
