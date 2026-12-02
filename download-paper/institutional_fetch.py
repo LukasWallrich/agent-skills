@@ -212,6 +212,8 @@ class BrowseTab:
         self.id = tab_id
         #: What the user last left unanswered, so that they are not asked again for it.
         self.unanswered = None
+        #: When another extension's popup began to cover the page, which blocks browse from it.
+        self.covered_since = None
         self.group = group or f"download-paper-{os.getpid()}-{next(_GROUP_SEQ)}"
 
     def __enter__(self):
@@ -293,9 +295,12 @@ class BrowseTab:
         for attempt in range(2):
             rc, out, err = _run_browse(["eval", "--json", payload], timeout=timeout + 10)
             if rc == 0:
+                self.covered_since = None
                 return _format_js_result(out)
             msg = (err or out or "browse eval failed")
             low = msg.lower()
+            if "another extension's popup" in low and self.covered_since is None:
+                self.covered_since = time.time()
             if attempt == 0 and ("navigated" in low or "execution context was destroyed" in low):
                 time.sleep(1)
                 continue
@@ -309,6 +314,7 @@ class BrowseTab:
 
     def nav(self, url, timeout=45):
         """Navigate this background tab to `url`."""
+        self.covered_since = None
         if self.id is None:
             raise ChromeError("browse tab is closed")
         payload = json.dumps({"tab": self.id, "url": url})
@@ -328,9 +334,13 @@ class BrowseTab:
                 return
             raise ChromeError(msg)
 
+    def covered(self):
+        """Whether an extension's popup has covered the page for long enough to give up on it."""
+        return self.covered_since is not None and time.time() - self.covered_since > 4
+
     def wait_for_pdf(self, timeout=20):
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while time.time() < deadline and not self.covered():
             if self.js_soft("document.contentType") == "application/pdf":
                 return True
             time.sleep(1)
@@ -338,7 +348,7 @@ class BrowseTab:
 
     def wait_for_load(self, timeout=20, off_host=None):
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while time.time() < deadline and not self.covered():
             state = self.js_soft("document.readyState+'|'+location.hostname")
             ready, _, host = state.partition("|")
             if ready == "complete" and host and host != off_host:
@@ -352,7 +362,7 @@ class BrowseTab:
             got = self.js_soft(code)
             if got not in blank:
                 return got
-            if time.time() >= deadline:
+            if time.time() >= deadline or self.covered():
                 return None
             time.sleep(1)
 
@@ -440,6 +450,12 @@ return {{ __browse_pdf__: true }};
         finally:
             shutil.rmtree(folder, ignore_errors=True)
             self.js_soft("delete globalThis.__browse_pdf_b64; 1", timeout=10)
+
+    def click_text(self, text):
+        """A trusted click on the element showing exactly `text`. False if it could not be clicked."""
+        return not self._exec_sentinel(
+            f"await page.getByText({json.dumps(text)}, {{exact: true}}).first().click({{timeout: 5000}}); "
+            "return {__browse_pdf__: true}", timeout=15).get("error")
 
     def handoff(self, message, timeout=300):
         """Show an in-page handoff card on this tab and wait until the user clicks Continue."""
@@ -564,8 +580,10 @@ CHALLENGE_JS = ("(function(){var shown=function(e){var r=e.getBoundingClientRect
                 ".test(f[j].src||'')&&shown(f[j]))return 'widget';"
                 "var b=(document.body&&document.body.innerText)||'';"
                 "return location.href+'\\n'+(document.title||'')+'\\n'+(b.length<1500?b:'')})()")
-#: OpenAthens' refusal page. The user is already signed in, so there is nothing to wait for.
-RESTRICTED_JS = ("(/openathens[.]net$/i.test(location.hostname)&&/OA-AP-4032|restricted by your organi[sz]ation/i"
+#: OpenAthens' refusals: the institution restricts the resource, or OpenAthens does not cover the
+#: publisher. Signing in would change neither, so there is nothing to wait for.
+RESTRICTED_JS = ("(/openathens[.]net$/i.test(location.hostname)&&"
+                 "/OA-AP-4032|restricted by your organi[sz]ation|redirector is not aware of the resource/i"
                  ".test((document.body&&document.body.innerText)||'')?'yes':'')")
 META_PDF_JS = "(document.querySelector('meta[name=citation_pdf_url]')||{}).content||''"
 PDF_LINKS_JS = ("Array.from(document.querySelectorAll('a[href]')).map(function(a){return a.href})"
@@ -596,7 +614,7 @@ def article_pdf_links(links, doi, here):
 
 
 def access_restricted(tab):
-    """Whether the institution has refused this resource (OpenAthens OA-AP-4032)."""
+    """Whether OpenAthens has refused this resource."""
     return tab.js_soft(RESTRICTED_JS) == "yes"
 
 
@@ -630,6 +648,80 @@ def notify(message):
             return
         reason = ((r.stdout or "") + (r.stderr or "")).strip().partition("\n")[0]
         print(f"  notification failed ({os.path.basename(command[0])}): {reason}", file=sys.stderr)
+
+
+#: Pages between a sign-in and the article that need one click and no credentials.
+CONTINUE_PAGES = {"id.elsevier.com": "Continue without linking"}
+PASSWORD_JS = ("(Array.from(document.querySelectorAll('input[type=password]')).some(function(e){"
+               "var r=e.getBoundingClientRect();return r.width>20&&r.height>5})?'yes':'')")
+
+
+def login_choices():
+    """{institution: option to choose on its OpenAthens page}, from INSTITUTION_OPENATHENS_LOGIN.
+
+    The setting is `domain=Option text`, with `;` between institutions.
+    """
+    import download_paper as dp
+    pairs = [p.partition("=") for p in dp.load_key_file().get("INSTITUTION_OPENATHENS_LOGIN", "").split(";")]
+    return {domain.strip().lower(): option.strip() for domain, _, option in pairs if option.strip()}
+
+
+def sso_click(url, choices):
+    """The text to click on the sign-in page `url` to go on with single sign-on, or None."""
+    parts = urlparse(url)
+    m = re.match(r"/auth/([^/]+)", parts.path)
+    if parts.netloc == "login.openathens.net" and m:
+        return choices.get(m.group(1).lower())
+    return CONTINUE_PAGES.get(parts.netloc)
+
+
+def sign_on(tab, log, timeout=20):
+    """Let single sign-on finish, clicking through the pages that need no credentials.
+
+    Stops at once at a password field or a refusal, which are for the user to see.
+    """
+    choices, clicked = login_choices(), set()
+    deadline = time.time() + timeout
+    quiet = 0
+    while time.time() < deadline and not tab.covered():
+        url = tab.js_soft("location.href")
+        text = sso_click(url, choices)
+        if text and urlparse(url).netloc not in clicked and tab.click_text(text):
+            log(f"  signing in: {text}")
+            clicked.add(urlparse(url).netloc)
+        elif url and needs_user(tab) != "sign-in" and not text:
+            quiet += 1
+            if quiet == 2:      # the redirects have settled
+                return
+        else:
+            quiet = 0
+            if tab.js_soft(PASSWORD_JS) == "yes":
+                return
+        time.sleep(1.5)
+
+
+def article_url(tab, doi):
+    """Where the DOI leads, or the doi.org link when that could not be found out.
+
+    OpenAthens signs in for a publisher's own address. A doi.org address reaches some
+    publishers without any sign-in.
+    """
+    landing = f"https://doi.org/{doi}"
+    tab.nav(landing)
+    deadline = time.time() + 20
+    last = ""
+    while time.time() < deadline:
+        time.sleep(1.5)
+        here = tab.js_soft("location.href")
+        if here == last and here.startswith("http") and urlparse(here).netloc not in ("doi.org", "linkinghub.elsevier.com"):
+            return landing if any(k in urlparse(here).netloc for k in LOGIN_MARKERS) else here.partition("#")[0]
+        last = here
+    return landing
+
+
+def redirector(via, url):
+    """`url` through OpenAthens institution `via`."""
+    return f"https://go.openathens.net/redirector/{via}?url={quote(url, safe='')}"
 
 
 def hold_for_user(tab, wait, log, what=""):
@@ -674,15 +766,18 @@ def hold_for_user(tab, wait, log, what=""):
 
 def publisher_attempt(doi, tab, save, wait, via, log):
     """The DOI's publisher, through OpenAthens institution `via` (or directly)."""
-    landing = f"https://doi.org/{doi}"
-    tab.nav(f"https://go.openathens.net/redirector/{via}?url={quote(landing, safe='')}"
-            if via else landing)
+    landing = article_url(tab, doi) if via else f"https://doi.org/{doi}"
+    tab.nav(redirector(via, landing) if via else landing)
     time.sleep(3)
     tab.wait_for_load(30, off_host="doi.org")
+    sign_on(tab, log)
     if not hold_for_user(tab, wait, log, doi):
         return False
     tab.wait_for_load(30)
     here = tab.js_soft("location.href")
+    if tab.covered():
+        log(f"  [{via or 'direct'}] another extension's popup covers the article page; trying its PDF address")
+        here = landing
     log(f"  [{via or 'direct'}] at {here[:90]}")
     if access_restricted(tab):
         log(f"  [{via or 'direct'}] not available through this institution")
@@ -704,10 +799,10 @@ def publisher_attempt(doi, tab, save, wait, via, log):
 def ebsco_attempt(doi, tab, save, wait, profile, log, via=""):
     """EBSCOhost by DOI (PsycInfo, then all databases), through `via`'s OpenAthens."""
     search = f"https://research.ebsco.com/c/{profile}/search"
-    tab.nav(f"https://go.openathens.net/redirector/{via}?url={quote(search, safe='')}"
-            if via else search)
+    tab.nav(redirector(via, search) if via else search)
     time.sleep(3)
     tab.wait_for_load(30)
+    sign_on(tab, log)
     if not hold_for_user(tab, wait, log, doi):
         return False
     if access_restricted(tab):
@@ -767,8 +862,8 @@ def source_passes(institutions, ebsco_profile):
 
     `step(doi, tab, save, wait, log)` returns True when it saved the PDF. Each
     source runs over the whole batch before the next starts: OpenAthens holds one
-    institution's session at a time, so alternating per DOI would ask for a
-    sign-in at every switch. APA (EBSCO_ONLY) skips the publisher passes.
+    institution's session at a time, so alternating per DOI would sign in again
+    at every switch. APA (EBSCO_ONLY) skips the publisher passes.
     """
     first, rest = (institutions[:1] or [""])[0], institutions[1:]
 
@@ -844,16 +939,19 @@ def already_held(doi, out, record, force=False):
         tmp.unlink(missing_ok=True)
 
 
-def fetch_with_user(doi, tab, save, wait, keys, log):
-    """One paper through the home institution, then EBSCO, asking the user where needed.
+def institutions_from(keys):
+    """OpenAthens institutions in the order to try them, the home institution first."""
+    return [d.strip() for d in ",".join(
+        [keys.get("INSTITUTION_OPENATHENS_DOMAIN", ""), keys.get("INSTITUTION_OPENATHENS_EXTRA", "")]
+    ).split(",") if d.strip()]
 
-    Returns the label of the source that gave the PDF, or None. Further institutions
-    are left to a batch (`run_interactive`): each switch of institution needs a new
-    sign-in, so trying them paper by paper would ask over and over.
+
+def fetch_with_user(doi, tab, save, wait, keys, log):
+    """One paper through every source in order, asking the user where needed.
+
+    Returns the label of the source that gave the PDF, or None.
     """
-    home = keys.get("INSTITUTION_OPENATHENS_DOMAIN", "").strip()
-    passes = source_passes([home] if home else [], keys.get("INSTITUTION_EBSCO_PROFILE", ""))
-    for label, step in passes:
+    for label, step in source_passes(institutions_from(keys), keys.get("INSTITUTION_EBSCO_PROFILE", "")):
         log(f"  Chrome candidate ({label})")
         if step(doi, tab, save, wait, log):
             return label
@@ -881,9 +979,7 @@ def run_interactive(args):
         raise SystemExit("More than 30 DOIs: licences often prohibit systematic downloading; "
                          "split the batch only with the user's agreement.")
     keys = dp.load_key_file()
-    institutions = [d.strip() for d in ",".join(
-        [keys.get("INSTITUTION_OPENATHENS_DOMAIN", ""), keys.get("INSTITUTION_OPENATHENS_EXTRA", "")]
-    ).split(",") if d.strip()]
+    institutions = institutions_from(keys)
     ebsco_profile = keys.get("INSTITUTION_EBSCO_PROFILE", "")
     catalogue = keys.get("INSTITUTION_OPENURL", "")
     out_dir = Path(args.out or ".")

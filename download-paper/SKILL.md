@@ -22,9 +22,10 @@ allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*ha
 PDF_PATH=$($SKILL_DIR/download_paper.py --doi "DOI_HERE" 2>/tmp/download_paper.log)
 ```
 
-By default the Chrome step waits for the user at a sign-in or bot check, with a notification and
-an in-page **Continue** card. Give the command 10 minutes or run it in the background, tell the user
-it may ask, and pass `--wait 0` when nobody is there to answer.
+The Chrome step goes through each institution in turn and completes single sign-on by itself. It
+waits for the user only at a password, an unfamiliar sign-in page or a bot check, with a
+notification and an in-page **Continue** card. Give the command 10 minutes or run it in the
+background, tell the user it may ask, and pass `--wait 0` when nobody is there to answer.
 
 Run the script directly — its shebang is `uv run --script`, which installs
 [`fetchpdf`](https://github.com/The-Metascience-Observatory/fetchpdf) and `ddgs` into a
@@ -51,7 +52,8 @@ Sources, in order:
 7. Google Scholar via SerpAPI
 8. The user's running, signed-in Chrome — one background tab walks the Scholar links plain
    HTTP could not fetch, then the publisher's own PDF URLs (canonical URL by DOI prefix,
-   `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then the library's sign-in and EBSCOhost
+   `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then the publisher through the home institution, EBSCOhost, and the publisher through
+   each further institution
 
 Every PDF from steps 2–8 is checked against the requested DOI, title and page range. A
 different paper, or a publisher preview of only the first page, is discarded and the walk
@@ -228,10 +230,10 @@ pandoc -f jats -t html5 --standalone --metadata title="..." paper.xml -o paper.h
 Pandoc's JATS reader silently drops the back matter — append the `<ref-list>` from the XML
 yourself.
 
-## Step 1c: Batches and further institutions
+## Step 1c: Batches, and papers only the user can open
 
-For papers Step 1 misses, or several paywalled papers at once, so that the user signs in to each
-institution only once:
+For several paywalled papers at once, signing in to each institution only once, and for papers
+Step 1 misses, which the user then opens by hand:
 
 ```bash
 $SKILL_DIR/institutional_fetch.py --doi-file failed.txt --out ./pdfs [--sep=--] [--wait 300]
@@ -243,8 +245,7 @@ because OpenAthens holds one institution's session at a time:
 
 1. the publisher, through `INSTITUTION_OPENATHENS_DOMAIN`
 2. EBSCOhost (`INSTITUTION_EBSCO_PROFILE`), reached through that institution
-3. the publisher, through each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated),
-   which can need a sign-in of its own
+3. the publisher, through each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated)
 4. the user
 
 APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
@@ -253,11 +254,14 @@ Institutional access uses the OpenAthens redirector, one hop for any publisher a
 the institution's entitlement (see Step 3b):
 
 ```
-https://go.openathens.net/redirector/<institution-domain>?url=<article-or-doi-url>
+https://go.openathens.net/redirector/<institution-domain>?url=<publisher-article-url>
 ```
 
-If OpenAthens says the institution has restricted the resource, the run logs it and moves on;
-signing in would not help.
+Give it the publisher's address: with a `doi.org` one, some publishers open without any sign-in.
+
+If OpenAthens refuses the resource or does not cover the publisher, the run logs it and moves on;
+signing in would not help. If it logs that another extension's popup covers the page, ask the user
+to dismiss the popup or switch that extension off for the site.
 
 Self-clearing bot checks get a short grace poll. When a person is needed, the script posts a
 macOS notification and shows an in-page **Continue** card on the background tab. If it logs
@@ -297,7 +301,7 @@ paywalled papers and truly unreachable copies), in the order worth trying.
 
 ### 3a: Get the institution's session into Chrome
 
-Step 1 signs in through the home institution's OpenAthens, and Step 1c also through the others. If
+Steps 1 and 1c sign in through every configured institution. If
 the prompt went unanswered, ask the user whether they are there and re-run Step 1.
 
 If a DOI still lands on "Buy article" / "Pay-per-view" after signing in, the institution
@@ -402,7 +406,10 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
   Enables the EBSCO candidate in the Chrome step.
 - `INSTITUTION_OPENATHENS_DOMAIN` — the OpenAthens redirector slug, e.g. `example.ac.uk`
   (not the publisher URL), for Steps 1 and 1c. Without it, they go to the publisher directly.
-- `INSTITUTION_OPENATHENS_EXTRA` — further OpenAthens slugs, comma-separated, tried after EBSCO in Step 1c.
+- `INSTITUTION_OPENATHENS_EXTRA` — further OpenAthens slugs, comma-separated, tried after EBSCO.
+- `INSTITUTION_OPENATHENS_LOGIN` — which option to choose where an institution's OpenAthens page
+  offers several, as `domain=Option text`, with `;` between institutions, e.g.
+  `example.ac.uk=Login for Library Members`. Without it, the user is asked to choose.
 - `INSTITUTION_OPENURL` — the library catalogue's OpenURL resolver, with `{doi}` in it, for
   Step 1c's last pass.
 - `WILEY_TDM_TOKEN`, `SPRINGER_OA_API_KEY` — enable the publisher APIs. `SPRINGER_META_API_KEY`

@@ -413,17 +413,87 @@ def test_wait_zero_never_asks(monkeypatch):
     assert not inf.hold_for_user(tab, 0, lambda m: None, "10.1/x") and not tab.asked
 
 
-def test_one_paper_stays_with_the_home_institution_and_ebsco(monkeypatch):
+def test_one_paper_goes_through_home_ebsco_and_the_other_institutions(monkeypatch):
     calls = []
     monkeypatch.setattr(inf, "publisher_attempt", lambda doi, tab, save, wait, via, log: calls.append(("pub", via)))
     monkeypatch.setattr(inf, "ebsco_attempt",
-                        lambda doi, tab, save, wait, profile, log, via: calls.append(("ebsco", via)) or True)
+                        lambda doi, tab, save, wait, profile, log, via: calls.append(("ebsco", via)))
     keys = {"INSTITUTION_OPENATHENS_DOMAIN": "home.ac.uk", "INSTITUTION_OPENATHENS_EXTRA": "other.ac.uk",
             "INSTITUTION_EBSCO_PROFILE": "abc"}
-    assert inf.fetch_with_user("10.1/x", None, None, 5, keys, lambda m: None) == "EBSCOhost abc"
-    assert calls == [("pub", "home.ac.uk"), ("ebsco", "home.ac.uk")]
+    assert inf.fetch_with_user("10.1/x", None, None, 5, keys, lambda m: None) is None
+    assert calls == [("pub", "home.ac.uk"), ("ebsco", "home.ac.uk"), ("pub", "other.ac.uk")]
+
+
+AUTH = "https://login.openathens.net/auth/other.ac.uk/o/1?x=1"
+
+
+class SsoTab:
+    """Pages reached one after another, each left by clicking; `password` pages hold a field."""
+    def __init__(self, *pages, password=()):
+        self.pages, self.password, self.clicks = list(pages), password, []
+
+    def js_soft(self, code):
+        here = self.pages[0]
+        if code == "location.href":
+            return here
+        if code == inf.PASSWORD_JS:
+            return "yes" if here in self.password else ""
+        return f"{here}\n\n" if code == inf.CHALLENGE_JS else ""
+
+    def covered(self):
+        return False
+
+    def click_text(self, text):
+        self.clicks.append(text)
+        self.pages = self.pages[1:] or self.pages
+        return True
+
+
+@pytest.fixture
+def choices(monkeypatch):
+    monkeypatch.setenv("INSTITUTION_OPENATHENS_LOGIN", "home.ac.uk=Staff; other.ac.uk = Login for Library Members")
+    monkeypatch.setattr(inf.time, "sleep", lambda s: None)
+
+
+def test_single_sign_on_is_clicked_through(choices):
+    tab = SsoTab(AUTH, "https://id.elsevier.com/as/authorization.oauth2", "https://pub.example/article")
+    inf.sign_on(tab, lambda m: None)
+    assert tab.clicks == ["Login for Library Members", "Continue without linking"]
+
+
+def test_a_password_page_is_left_to_the_user(choices):
+    page = "https://idp.example/login"
+    tab = SsoTab(AUTH, page, password=(page,))
+    inf.sign_on(tab, lambda m: None)
+    assert tab.clicks == ["Login for Library Members"] and inf.needs_user(tab) == "sign-in"
+
+
+def test_an_unknown_sign_in_choice_is_left_to_the_user(choices):
+    tab = SsoTab(AUTH.replace("other", "unknown"), password=(AUTH.replace("other", "unknown"),))
+    inf.sign_on(tab, lambda m: None)
+    assert not tab.clicks
+
+
+def test_openathens_gets_the_publishers_address(monkeypatch):
+    here = iter(["https://doi.org/10.1/x", "https://linkinghub.elsevier.com/a", "https://linkinghub.elsevier.com/a",
+                 "https://pub.example/a#top", "https://pub.example/a#top"])
+    tab = type("T", (), {"nav": lambda self, url: None, "js_soft": lambda self, code: next(here)})()
+    monkeypatch.setattr(inf.time, "sleep", lambda s: None)
+    assert inf.article_url(tab, "10.1/x") == "https://pub.example/a"
 
 
 def test_interactive_is_the_default_mode(identity, monkeypatch, tmp_path):
     (tmp_path / "10.1_x.pdf").write_bytes(PDF)
     assert run_cli(monkeypatch, "--doi", "10.1/x", "--out", str(tmp_path)) == 0
+
+
+def test_a_page_covered_by_another_extension_is_given_up_quickly(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(inf.time, "time", lambda: clock[0])
+    monkeypatch.setattr(inf.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (
+        (0, "", "") if args[0] == "navigate" else (1, "", "Another extension's popup is covering the page")))
+    tab = inf.BrowseTab(tab_id=777, group="g")
+    assert not tab.wait_for_pdf(60) and clock[0] < 110 and tab.covered()
+    tab.nav("https://pub.example/a.pdf")          # a new page starts uncovered
+    assert not tab.covered()
