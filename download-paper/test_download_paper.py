@@ -305,6 +305,16 @@ def test_chrome_refuses_a_truncated_preview(browser, monkeypatch, tmp_path):
     assert not os.path.exists(tmp)
 
 
+@pytest.mark.parametrize("wait, asked", [(0, False), (300, True)])
+def test_chrome_step_asks_the_user_only_with_wait(browser, monkeypatch, tmp_path, wait, asked):
+    monkeypatch.setattr(dp, "verify_identity", lambda *a: Verdict(False, "wrong_article"))
+    monkeypatch.setattr(dp.chrome, "fetch_ebsco", lambda *a, **k: None)
+    calls = []
+    monkeypatch.setattr(dp.chrome, "fetch_with_user", lambda *a: calls.append(a))
+    dp.browser_download("10.1/x", [], str(tmp_path / "part.pdf"), "A Title", "1-9", "abc", wait)
+    assert bool(calls) == asked
+
+
 def test_step_is_skipped_when_browse_is_not_connected(monkeypatch, tmp_path):
     monkeypatch.setattr(dp.chrome, "browse_connected", lambda: False)
     monkeypatch.setattr(dp.chrome, "BrowseTab", lambda: pytest.fail("Chrome must not be touched"))

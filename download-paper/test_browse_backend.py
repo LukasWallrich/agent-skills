@@ -385,3 +385,45 @@ def test_crossrefs_title_wins_over_the_given_one(monkeypatch):
     assert inf.identity_record("10.1/x", "Given") == {"title": "Real", "pages": "1-2"}
     monkeypatch.setattr(dp, "crossref_metadata", lambda doi: {})
     assert inf.identity_record("10.1/x", "Given")["title"] == "Given"
+
+
+def blocked_tab(monkeypatch, outcome="timeout"):
+    tab = inf.BrowseTab(tab_id=42, group="g")
+    tab.asked = []
+    monkeypatch.setattr(inf, "needs_user", lambda t: "sign-in")
+    monkeypatch.setattr(inf, "notify", lambda msg: None)
+    monkeypatch.setattr(tab, "js_soft", lambda *a, **k: "https://idp.example/sso")
+    monkeypatch.setattr(tab, "handoff", lambda msg, timeout: tab.asked.append(msg) or outcome)
+    return tab
+
+
+def test_an_unanswered_prompt_is_not_repeated_for_the_same_paper(monkeypatch):
+    tab = blocked_tab(monkeypatch)
+    log = lambda m: None
+    assert not inf.hold_for_user(tab, 10, log, "10.1/x")
+    assert not inf.hold_for_user(tab, 10, log, "10.1/x")
+    assert len(tab.asked) == 1
+    assert not inf.hold_for_user(tab, 10, log, "10.1/y")
+    assert len(tab.asked) == 2
+
+
+def test_wait_zero_never_asks(monkeypatch):
+    tab = blocked_tab(monkeypatch)
+    monkeypatch.setattr(inf, "notify", lambda msg: pytest.fail("must not notify"))
+    assert not inf.hold_for_user(tab, 0, lambda m: None, "10.1/x") and not tab.asked
+
+
+def test_one_paper_stays_with_the_home_institution_and_ebsco(monkeypatch):
+    calls = []
+    monkeypatch.setattr(inf, "publisher_attempt", lambda doi, tab, save, wait, via, log: calls.append(("pub", via)))
+    monkeypatch.setattr(inf, "ebsco_attempt",
+                        lambda doi, tab, save, wait, profile, log, via: calls.append(("ebsco", via)) or True)
+    keys = {"INSTITUTION_OPENATHENS_DOMAIN": "home.ac.uk", "INSTITUTION_OPENATHENS_EXTRA": "other.ac.uk",
+            "INSTITUTION_EBSCO_PROFILE": "abc"}
+    assert inf.fetch_with_user("10.1/x", None, None, 5, keys, lambda m: None) == "EBSCOhost abc"
+    assert calls == [("pub", "home.ac.uk"), ("ebsco", "home.ac.uk")]
+
+
+def test_interactive_is_the_default_mode(identity, monkeypatch, tmp_path):
+    (tmp_path / "10.1_x.pdf").write_bytes(PDF)
+    assert run_cli(monkeypatch, "--doi", "10.1/x", "--out", str(tmp_path)) == 0

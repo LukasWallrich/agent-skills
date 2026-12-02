@@ -22,6 +22,10 @@ allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*ha
 PDF_PATH=$($SKILL_DIR/download_paper.py --doi "DOI_HERE" 2>/tmp/download_paper.log)
 ```
 
+By default the Chrome step waits for the user at a sign-in or bot check, with a notification and
+an in-page **Continue** card. Give the command 10 minutes or run it in the background, tell the user
+it may ask, and pass `--wait 0` when nobody is there to answer.
+
 Run the script directly — its shebang is `uv run --script`, which installs
 [`fetchpdf`](https://github.com/The-Metascience-Observatory/fetchpdf) and `ddgs` into a
 managed environment on first use (a few seconds); later runs reuse uv's cache. The fetchpdf version
@@ -47,7 +51,7 @@ Sources, in order:
 7. Google Scholar via SerpAPI
 8. The user's running, signed-in Chrome — one background tab walks the Scholar links plain
    HTTP could not fetch, then the publisher's own PDF URLs (canonical URL by DOI prefix,
-   `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then EBSCOhost
+   `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then the library's sign-in and EBSCOhost
 
 Every PDF from steps 2–8 is checked against the requested DOI, title and page range. A
 different paper, or a publisher preview of only the first page, is discarded and the walk
@@ -70,10 +74,12 @@ Options:
 - `--zotero-find-pdf` — with `--add-to-zotero`, also try Zotero's Find Available PDF. See *Zotero* below.
 - `--no-browser` — skip the Chrome step. Zotero write authorization and
   `--zotero-find-pdf` can still open dialogs; omit both Zotero write flags and `--open`
-  for an unattended run.
+  for an unattended run, and pass `--wait 0` if it keeps the Chrome step.
 - `--playwright` — let fetchpdf render JS-heavy pages in a headless browser. Slower, and
   Cloudflare-protected publishers block it, so it is off by default.
 - `--accept-xml` — stop at Springer's XML instead of looking further for a PDF
+- `--wait SECONDS` — how long the Chrome step waits for the user (default 300). Asked once per
+  paper: an unanswered prompt is not repeated. `0` skips the library sign-in and never asks.
 - `--open` — on failure, open the best candidate URL in the user's browser for manual download
 
 Exit codes: 0 = success (PDF path on stdout), 1 = failure, 2 = opened in browser for manual
@@ -222,12 +228,13 @@ pandoc -f jats -t html5 --standalone --metadata title="..." paper.xml -o paper.h
 Pandoc's JATS reader silently drops the back matter — append the `<ref-list>` from the XML
 yourself.
 
-## Step 1c: Paywalled PDFs — the user's own Chrome, waiting for them
+## Step 1c: Batches and further institutions
 
-For papers Step 1 misses, or when sign-ins and bot checks need a person:
+For papers Step 1 misses, or several paywalled papers at once, so that the user signs in to each
+institution only once:
 
 ```bash
-$SKILL_DIR/institutional_fetch.py interactive --doi-file failed.txt --out ./pdfs [--sep=--] [--wait 300]
+$SKILL_DIR/institutional_fetch.py --doi-file failed.txt --out ./pdfs [--sep=--] [--wait 300]
 ```
 
 Tell the user before it starts, and run it in the background. It drives the running Chrome
@@ -290,10 +297,8 @@ paywalled papers and truly unreachable copies), in the order worth trying.
 
 ### 3a: Get the institution's session into Chrome
 
-`interactive` (Step 1c) signs in through OpenAthens and waits for the user. Step 1's Chrome step
-does not use the redirector: for that step, one login covers one publisher, so ask the user to
-open the `[publisher page]` URL, click *Access through your institution* and say when they are
-through; then re-run Step 1 with `--force`.
+Step 1 signs in through the home institution's OpenAthens, and Step 1c also through the others. If
+the prompt went unanswered, ask the user whether they are there and re-run Step 1.
 
 If a DOI still lands on "Buy article" / "Pay-per-view" after signing in, the institution
 does not subscribe to that journal (or that year), and another sign-in will not change it.
@@ -336,12 +341,12 @@ Always close any tab you opened (`page.close()` or `browse tabs close --tab <id>
 
 ### 3d: Run EBSCO on its own
 
-`institutional_fetch.py` holds the Chrome layer Step 1 uses. For one DOI, its CLI runs the EBSCO
-route only:
+`institutional_fetch.py` holds the Chrome layer Step 1 uses. `--ebsco` runs only EBSCO, for one DOI,
+without waiting for the user:
 
 ```bash
-$SKILL_DIR/institutional_fetch.py --doi "10.1037/edu0000827" 2>/tmp/inst.log
-$SKILL_DIR/institutional_fetch.py --doi "..." --all-db   # beyond PsycInfo
+$SKILL_DIR/institutional_fetch.py --doi "10.1037/edu0000827" --ebsco 2>/tmp/inst.log
+$SKILL_DIR/institutional_fetch.py --doi "..." --ebsco --all-db   # beyond PsycInfo
 ```
 
 Success prints the verified PDF's path on stdout (same contract as `download_paper.py`).
@@ -396,10 +401,10 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
   `research.ebsco.com/c/<cluster>/...` URL Chrome lands on after an institutional login.
   Enables the EBSCO candidate in the Chrome step.
 - `INSTITUTION_OPENATHENS_DOMAIN` — the OpenAthens redirector slug, e.g. `example.ac.uk`
-  (not the publisher URL), for `interactive`. Without it, `interactive` goes to the publisher directly.
-- `INSTITUTION_OPENATHENS_EXTRA` — further OpenAthens slugs, comma-separated, tried after EBSCO.
+  (not the publisher URL), for Steps 1 and 1c. Without it, they go to the publisher directly.
+- `INSTITUTION_OPENATHENS_EXTRA` — further OpenAthens slugs, comma-separated, tried after EBSCO in Step 1c.
 - `INSTITUTION_OPENURL` — the library catalogue's OpenURL resolver, with `{doi}` in it, for
-  `interactive`'s last pass.
+  Step 1c's last pass.
 - `WILEY_TDM_TOKEN`, `SPRINGER_OA_API_KEY` — enable the publisher APIs. `SPRINGER_META_API_KEY`
   gives metadata only, and this skill does not use it.
 - `CORE_API_KEY`, `ELSEVIER_API_KEY`, `OPENALEX_API_KEY` — optional; passed to fetchpdf's
@@ -412,7 +417,7 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
 Every machine has one local cache, `~/.claude/cache/pdfs/`, named by the MD5 of the lowercase DOI.
 Each verified PDF and Springer XML also goes to a private R2 bucket under `paper-cache/`, with
 the same file name and the route it came from as metadata, so any device can reuse it.
-`institutional_fetch.py interactive` stores verified downloads in both caches. Its one-DOI form
+`institutional_fetch.py` stores verified downloads in both caches. With `--ebsco` it
 goes straight to EBSCO, writes to the local cache by default (or `--out`), and shares the file in R2.
 Use `download_paper.py --force` to bypass cached copies and replace the shared copy.
 Legacy PDF cache names are migrated to the lowercase key on first use when the DOI's original

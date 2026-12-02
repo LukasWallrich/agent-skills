@@ -120,9 +120,9 @@ library's EBSCO cluster id to include EBSCO. Without `browse` the step is skippe
 `--no-browser` skips Chrome; Zotero write authorization and PDF lookup can still open dialogs.
 
 `download_paper.py` is a `uv run --script` file: run it directly, and uv installs its
-dependencies on first use. `institutional_fetch.py` holds the Chrome layer. Its `interactive`
-mode works through a batch with your library access and waits for you at sign-ins; its
-one-DOI form runs EBSCO only.
+dependencies on first use. `institutional_fetch.py` holds the Chrome layer. Its CLI
+works through a batch with your library access; `--ebsco` runs EBSCO only. Both scripts wait for
+you at sign-ins and bot checks by default (`--wait 0` in `download_paper.py` does not).
 
 `SERPAPI_API_KEYS` (comma-separated, tried in order; enables the Google Scholar step) and
 `RESEARCHER_EMAIL` (contact address for the open-access APIs) are read from the

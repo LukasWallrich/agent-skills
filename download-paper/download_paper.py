@@ -30,7 +30,9 @@ The download steps:
      a SerpAPI key is available. Each PDF link is downloaded and accepted only if
      fetchpdf's identity check says it is the requested paper.
   C. The user's running, signed-in Chrome, through OpenCode `browse`, when the steps
-     above found nothing. One background tab walks the Scholar links plain HTTP could not fetch, then the publisher's own PDF URLs, then EBSCOhost.
+     above found nothing. One background tab walks the Scholar links plain HTTP could
+     not fetch, then the publisher's own PDF URLs, then the library's sign-in and
+     EBSCOhost. It waits for the user at sign-ins and bot checks, unless `--wait 0`.
      `--no-browser` skips it.
 
 On success: prints the absolute path to the PDF on stdout, exits 0.
@@ -631,8 +633,12 @@ def accept_bytes(data, tmp_path, doi, title, pages, label):
     return False
 
 
-def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile):
-    """Walk the browser candidates in a background Chrome tab. Returns the URL kept."""
+def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile, wait=0):
+    """Walk the browser candidates in a background Chrome tab. Returns the URL kept.
+
+    With `wait`, the walk then goes through the library's sign-in and EBSCO, and asks
+    the user at a sign-in or bot check. If unanswered after `wait` seconds, it does not ask again.
+    """
     try:
         with chrome.open_tab() as tab:
             for url, source in browser_candidates(tab, doi, blocked_links):
@@ -640,6 +646,10 @@ def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile):
                 if accept_bytes(chrome.nav_then_fetch(tab, url), tmp_path,
                                 doi, title, pages, "browser fetch"):
                     return url
+            if wait > 0:
+                return chrome.fetch_with_user(
+                    doi, tab, lambda data: accept_bytes(data, tmp_path, doi, title, pages, "browser fetch"),
+                    wait, load_key_file(), log)
             if ebsco_profile:
                 log("  Chrome candidate (EBSCOhost): searching by DOI")
                 if accept_bytes(chrome.fetch_ebsco(tab, doi, ebsco_profile, all_db=True),
@@ -826,9 +836,11 @@ def zotero_find_pdf(key, doi, title=None, cache_dir=DEFAULT_CACHE_DIR):
 
 def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
                    force=False, use_playwright=False, use_browser=True,
-                   ebsco_profile="", accept_xml=False):
+                   ebsco_profile="", accept_xml=False, wait=0):
     """Returns (path, candidates). path is None on failure.
 
+    `wait` is how many seconds the Chrome step may wait for the user at a sign-in or
+    bot check; 0, the default for importers, never asks.
     `candidates` is an ordered list of (url, note) for manual download. With
     `accept_xml`, path can be a `.jats.xml` file: the walk stops at Springer's XML
     instead of carrying on to look for a PDF.
@@ -944,7 +956,7 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
         if use_browser:
             log("Trying the signed-in Chrome...")
             kept = browser_download(doi, blocked, tmp_path, meta.get("title") or title,
-                                    meta.get("pages"), ebsco_profile)
+                                    meta.get("pages"), ebsco_profile, wait)
             if kept:
                 keep("chrome")
                 log(f"Downloaded via Chrome: {kept}")
@@ -972,6 +984,9 @@ def main():
                         help="Let fetchpdf render JS-heavy pages in a headless browser")
     parser.add_argument("--no-browser", action="store_true",
                         help="Skip the step that fetches through the user's signed-in Chrome")
+    parser.add_argument("--wait", type=int, default=300, metavar="SECONDS",
+                        help="How long the Chrome step waits for the user at a sign-in or bot "
+                             "check, with a notification (default 300; 0 never asks)")
     parser.add_argument("--accept-xml", action="store_true",
                         help="Stop at Springer's JATS XML rather than look further for a "
                              "PDF: exit 3, with the path on stderr as FULLTEXT_XML=<path>")
@@ -1006,6 +1021,7 @@ def main():
         use_browser=not args.no_browser,
         ebsco_profile=keys.get("INSTITUTION_EBSCO_PROFILE", ""),
         accept_xml=args.accept_xml,
+        wait=args.wait,
     )
 
     if args.add_to_zotero:

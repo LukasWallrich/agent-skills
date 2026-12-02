@@ -32,8 +32,8 @@ Prereqs: OpenCode `browse` paired to Chrome, and Chrome signed in at the publish
 EBSCO (via your institution / OpenAthens).
 
 Usage:
-  ./institutional_fetch.py interactive --doi-file dois.txt --out ./pdfs
-  ./institutional_fetch.py --doi 10.1037/edu0000827 [--all-db] [--out out.pdf]   # EBSCO only
+  ./institutional_fetch.py --doi-file dois.txt --out ./pdfs
+  ./institutional_fetch.py --doi 10.1037/edu0000827 --ebsco [--all-db] [--out out.pdf]   # EBSCO only
 
 Set INSTITUTION_EBSCO_PROFILE to your library's cluster id — the <cluster> in the
 research.ebsco.com/c/<cluster>/... URL you land on after logging in.
@@ -210,6 +210,8 @@ class BrowseTab:
 
     def __init__(self, tab_id=None, group=None):
         self.id = tab_id
+        #: What the user last left unanswered, so that they are not asked again for it.
+        self.unanswered = None
         self.group = group or f"download-paper-{os.getpid()}-{next(_GROUP_SEQ)}"
 
     def __enter__(self):
@@ -633,11 +635,15 @@ def notify(message):
 def hold_for_user(tab, wait, log, what=""):
     """If the tab needs a sign-in or bot check, hand off to the user and wait until it clears.
 
-    Returns False only when the wait ran out with the page still blocked.
+    Returns False only when the page is still blocked. A person who did not answer
+    is not asked again for the same paper (`what`), and `wait` 0 never asks.
     """
     why = needs_user(tab)
     if not why:
         return True
+    if wait <= 0 or (what and tab.unanswered == what):
+        log(f"  {why} needed, not waiting for it")
+        return False
     here = tab.js_soft("location.href")
     # Give self-clearing bot checks ("Just a moment...") a brief grace window
     # before interrupting the user with a handoff card + system notification.
@@ -659,6 +665,7 @@ def hold_for_user(tab, wait, log, what=""):
         log("  cleared, continuing")
         return True
     if outcome != "continued":
+        tab.unanswered = what
         log(f"  {why} handoff ended ({outcome})")
     else:
         log(f"  {why} still present after Continue")
@@ -837,6 +844,22 @@ def already_held(doi, out, record, force=False):
         tmp.unlink(missing_ok=True)
 
 
+def fetch_with_user(doi, tab, save, wait, keys, log):
+    """One paper through the home institution, then EBSCO, asking the user where needed.
+
+    Returns the label of the source that gave the PDF, or None. Further institutions
+    are left to a batch (`run_interactive`): each switch of institution needs a new
+    sign-in, so trying them paper by paper would ask over and over.
+    """
+    home = keys.get("INSTITUTION_OPENATHENS_DOMAIN", "").strip()
+    passes = source_passes([home] if home else [], keys.get("INSTITUTION_EBSCO_PROFILE", ""))
+    for label, step in passes:
+        log(f"  Chrome candidate ({label})")
+        if step(doi, tab, save, wait, log):
+            return label
+    return None
+
+
 def run_interactive(args):
     """`interactive` mode: a batch of DOIs through the user's own Chrome.
 
@@ -905,6 +928,7 @@ def run_interactive(args):
                 log(f"-- pass: {label} ({len(todo)} DOIs)")
                 for doi in todo:
                     log(f"== {doi}")
+                    tab.unanswered = None        # a later pass can need a different sign-in
                     run(lambda d, save: step(d, tab, save, args.wait, log), doi)
             todo = [d for d in dois if d not in done]
             if todo:
@@ -947,7 +971,7 @@ def save_verified(data, doi, out, record):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("mode", nargs="?", default="fetch", choices=["fetch", "interactive"])
+    ap.add_argument("mode", nargs="?", default="interactive", choices=["interactive"])
     ap.add_argument("--doi", default="")
     ap.add_argument("--doi-file", default="", help="interactive: one DOI per line")
     ap.add_argument("--title", default="", help="title for the identity check when Crossref has none (one DOI)")
@@ -955,14 +979,16 @@ def main():
                     help="interactive: seconds to wait for the user each time")
     ap.add_argument("--sep", default="_", help="interactive: '/' in the DOI becomes this in file names")
     ap.add_argument("--ebsco", action="store_true",
-                    help="accepted for older commands: without `interactive`, EBSCO is the only route")
+                    help="EBSCO only, without waiting for the user (one --doi)")
     ap.add_argument("--all-db", action="store_true",
-                    help="EBSCO: search all databases, not just PsycInfo")
+                    help="with --ebsco: search all databases, not just PsycInfo")
     ap.add_argument("--force", action="store_true",
                     help="interactive: fetch even if the cache, Zotero or R2 holds a copy")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
-    if args.mode == "interactive":
+    if args.all_db and not args.ebsco:
+        raise SystemExit("--all-db goes with --ebsco; otherwise all databases are searched anyway.")
+    if not args.ebsco:
         args.doi_list = [args.doi] if args.doi else []
         return run_interactive(args)
     if not args.doi:
