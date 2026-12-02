@@ -563,7 +563,7 @@ CHALLENGE_JS = ("(function(){var shown=function(e){var r=e.getBoundingClientRect
                 "var b=(document.body&&document.body.innerText)||'';"
                 "return location.href+'\\n'+(document.title||'')+'\\n'+(b.length<1500?b:'')})()")
 #: OpenAthens' refusal page. The user is already signed in, so there is nothing to wait for.
-RESTRICTED_JS = ("(/OA-AP-4032|restricted by your organi[sz]ation/i"
+RESTRICTED_JS = ("(/openathens[.]net$/i.test(location.hostname)&&/OA-AP-4032|restricted by your organi[sz]ation/i"
                  ".test((document.body&&document.body.innerText)||'')?'yes':'')")
 META_PDF_JS = "(document.querySelector('meta[name=citation_pdf_url]')||{}).content||''"
 PDF_LINKS_JS = ("Array.from(document.querySelectorAll('a[href]')).map(function(a){return a.href})"
@@ -809,25 +809,30 @@ def _copy_whole(source, dest):
         part.unlink(missing_ok=True)
 
 
-def already_held(doi, out, record):
-    """Whether `out` holds this paper, after filling it from the cache, Zotero or R2 if needed."""
+def already_held(doi, out, record, force=False):
+    """Where this paper is held, after filling `out` from the cache, Zotero or R2 if needed, or None.
+
+    `force` looks only at `out`: a held copy can be a preprint of the article wanted.
+    """
     import download_paper as dp
     title, pages = record["title"], record["pages"]
     if out.exists():
         if dp.verify_identity(str(out), doi, title, pages).ok:
-            return True
+            return "output folder"
         print(f"  {out} is not this paper (or cannot be checked); trying to replace it", file=sys.stderr)
+    if force:
+        return None
     cached = dp.doi_to_cache_path(doi, dp.DEFAULT_CACHE_DIR)
     if dp.validate_pdf(cached) and dp.verify_identity(cached, doi, title, pages).ok:
         _copy_whole(cached, out)
-        return True
+        return "local cache"
     tmp = out.with_name(out.name + ".part")
     try:
         found = dp.find_existing(doi, title, pages, str(tmp))
         if found:
             tmp.replace(out)
             keep_shared(doi, out, found)
-        return bool(found)
+        return found
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -866,8 +871,9 @@ def run_interactive(args):
     records, done = {}, set()
     for doi in dois:
         records[doi] = identity_record(doi, args.title)
-        if already_held(doi, out_of(doi), records[doi]):
-            log(f"== {doi}\n  already held")
+        held = already_held(doi, out_of(doi), records[doi], args.force)
+        if held:
+            log(f"== {doi}\n  already held ({held})")
             print(out_of(doi), flush=True)
             done.add(doi)
         elif not records[doi]["title"]:
@@ -952,6 +958,8 @@ def main():
                     help="accepted for older commands: without `interactive`, EBSCO is the only route")
     ap.add_argument("--all-db", action="store_true",
                     help="EBSCO: search all databases, not just PsycInfo")
+    ap.add_argument("--force", action="store_true",
+                    help="interactive: fetch even if the cache, Zotero or R2 holds a copy")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.mode == "interactive":

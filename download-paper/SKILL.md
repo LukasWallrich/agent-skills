@@ -259,7 +259,8 @@ macOS notification and shows an in-page **Continue** card on the background tab.
 **Continue** the script inspects every tab in the run's tab group (including `target="_blank"`
 popups) and saves the first PDF that passes the identity check.
 
-Files in `--out`, the local cache, Zotero and R2 are checked first and need no browser. A DOI
+Copies already in `--out`, the local cache, Zotero or R2 count as done and need no browser. They
+can be preprints: pass `--force` to fetch anyway when the user wants the published article. A DOI
 with no Crossref title may need `--title`, which works with a single `--doi` only.
 
 **Batches stop at 30 DOIs.** Library licences often prohibit systematic downloading, and a
@@ -411,9 +412,8 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
 Every machine has one local cache, `~/.claude/cache/pdfs/`, named by the MD5 of the lowercase DOI.
 Each verified PDF and Springer XML also goes to a private R2 bucket under `paper-cache/`, with
 the same file name and the route it came from as metadata, so any device can reuse it.
-`institutional_fetch.py interactive` checks `--out`, the local cache, Zotero and R2 before using
-Chrome, and stores verified downloads in both caches. Its one-DOI form goes straight to EBSCO,
-writes to the local cache by default (or `--out`), and shares the file in R2.
+`institutional_fetch.py interactive` stores verified downloads in both caches. Its one-DOI form
+goes straight to EBSCO, writes to the local cache by default (or `--out`), and shares the file in R2.
 Use `download_paper.py --force` to bypass cached copies and replace the shared copy.
 Legacy PDF cache names are migrated to the lowercase key on first use when the DOI's original
 case is supplied. Existing local cache entries are trusted; copies restored from Zotero or R2

@@ -353,7 +353,8 @@ def test_a_cached_copy_saves_the_fetch(identity, monkeypatch, tmp_path):
     with open(dp.doi_to_cache_path("10.1/x", dp.DEFAULT_CACHE_DIR), "wb") as f:
         f.write(PDF)
     out = tmp_path / "a.pdf"
-    assert inf.already_held("10.1/x", out, RECORD) and out.read_bytes() == PDF
+    assert not inf.already_held("10.1/x", out, RECORD, force=True) and not out.exists()
+    assert inf.already_held("10.1/x", out, RECORD) == "local cache" and out.read_bytes() == PDF
 
 
 def run_cli(monkeypatch, *argv):
