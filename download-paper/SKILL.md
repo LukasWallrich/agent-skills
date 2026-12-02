@@ -51,7 +51,8 @@ Sources, in order:
 
 Every PDF from steps 2–8 is checked against the requested DOI, title and page range. A
 different paper, or a publisher preview of only the first page, is discarded and the walk
-moves on to the next candidate.
+moves on to the next candidate. When a plausible PDF fails the automated identity check,
+follow [the verification steps below](#verify-pdf-identity) before treating it as a miss.
 
 **What the Chrome step needs** (it logs one line and skips when any of these is missing):
 
@@ -79,6 +80,26 @@ Options:
 
 Exit codes: 0 = success (PDF path on stdout), 1 = failure, 2 = opened in browser for manual
 download, 3 = XML full text only, with `--accept-xml`. stdout only ever carries a verified PDF.
+
+### Verify PDF identity
+
+Use the first page for a quick check. If it is inconclusive, inspect pages 2–3
+(`pdftotext -f 1 -l 3 -layout`) and continue to the first article page if the PDF begins
+with a repository or publisher cover. Render and OCR image-only or garbled pages, or
+read the rendered page directly. Use the original script for non-Latin titles.
+
+Compare the article's own title, authors and publication year with the full DOI record
+in Crossref, at the publisher, or in EBSCO's **Details** view. A small spelling, OCR or
+punctuation difference calls for corroboration. Accept a near title when the author
+and year agree and the publication details, such as journal, volume and opening page
+or article number, corroborate the match. Record which PDF page established identity
+and which fields matched. A DOI that appears only in a citation, reference list or
+supplement does not identify the main article.
+
+If an automated check rejects a plausible candidate, keep or re-fetch it in a private
+temporary location for manual review. If the evidence is still inconclusive, report
+the discrepancy and mark the candidate as unverified. Keep it out of named deliverables,
+Zotero and shared caches until its identity is confirmed.
 
 ### Zotero
 
@@ -198,7 +219,7 @@ that one. Recipe:
 1. `preview_navigate` to the article landing page (same origin as the PDF).
 2. `preview_evaluate`: same-origin `fetch(pdfUrl, {credentials:'include'})` →
    `URL.createObjectURL(new Blob(...))` → `<a download>` click.
-3. `preview_status` → `downloads[]` → copy the local `path` on the host; verify page 1.
+3. `preview_status` → `downloads[]` → copy the local `path` on the host and [verify the PDF](#verify-pdf-identity).
 
 Two dead ends, verified the hard way — the download-manager click is the only practical
 byte exfil: the renderer cannot reach loopback (`fetch` to `http://127.0.0.1:<port>` fails
@@ -405,19 +426,11 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
   anywhere on the machine makes `institutional_fetch.py` wait (now capped at 2 minutes,
   with an error naming `chrome_cdp_download.py`) even though the real profile is idle.
   Use the CDP route rather than hunting for the offending process.
-- **A non-Latin title cannot be identity-checked by title words.** Arabic, Chinese and
-  Cyrillic titles normalise to almost nothing, so a 0% title match is not evidence the PDF
-  is wrong. The identity check can then refuse the right paper: re-run
-  `chrome_cdp_download.py` with `--no-verify` and read page 1 by hand.
-- **Verify page 1 against the DOI or title for anything you fetch by hand.** Title-based
-  search returns topically-similar papers under the DOI you asked for, and a mislabelled
-  PDF silently corrupts whatever dataset it lands in. `download_paper.py` and
-  `institutional_fetch.py` both run fetchpdf's identity check themselves, and also refuse a
-  PDF whose only evidence is the printed DOI when its front pages carry under 70% of the
-  title — a paper citing the DOI, or the article's supplement, prints it too
-  ([fetchpdf#5](https://github.com/The-Metascience-Observatory/fetchpdf/issues/5)); the `browser-use`
-  and Wayback routes do not — an archived "PDF" URL may capture an interstitial page, so
-  confirm the bytes (`%PDF` magic, `pdftotext -l 1`) as well as the identity.
+- **Browser and archive downloads need an identity check.** Confirm the PDF signature,
+  check for truncation and follow [Verify PDF identity](#verify-pdf-identity).
+  The scripted check already inspects the front pages and guards against false positives
+  when a different paper cites the target DOI or a supplement prints it
+  ([fetchpdf#5](https://github.com/The-Metascience-Observatory/fetchpdf/issues/5)).
 - **Navigate before you fetch.** Cross-origin fetch of a publisher PDF is CORS-blocked. The
   Chrome step navigates the tab to the PDF URL first, waits until
   `document.contentType == 'application/pdf'`, then fetches same-origin with credentials —
@@ -432,11 +445,19 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
 - **`Content-Disposition: attachment` URLs never reach the viewer.** Chrome drops the file
   in `~/Downloads` and the tab stays put, so the wait times out. Prefer the inline PDF URL
   of a pair (`/doi/pdf/…` over `/doi/pdfdirect/…?download=true`).
-- **Signed EBSCO content URLs need no cookies.** `content.ebscohost.com/cds/retrieve?content=<token>`
-  authenticates itself; plain `curl` downloads it. Don't rebuild the cookie dance for it.
-- **EBSCO failure modes are informative.** No record id means EBSCO does not index the
-  paper; a record with no content URL means EBSCO has "Linked Full Text" only — a link-out
-  to the publisher, not a hosted PDF.
+- **EBSCO PDF viewer stalls.** If the viewer stays on “Loading…” or a signed transfer
+  returns HTTP 200 and then times out, inspect the viewer's observed
+  `/api/researcher-edge-aggregator/v1/records/<id>/fulltext/pdf` request in the signed-in
+  browser. Reuse its query parameters with `intent=download` and read the `url` from the
+  JSON response. Fetch the resulting `content.ebscohost.com/cds/retrieve` URL with
+  `curl -fSL --http1.1` and a bounded timeout. The signed URL authenticates itself.
+  Check that the transfer completed and [verify the PDF](#verify-pdf-identity) before
+  saving it under the requested name. The download intent and HTTP/1.1 together
+  recovered all 13 stalled transfers in one batch.
+- **Distinguish a stalled EBSCO viewer from a link-out.** An empty resource-timing lookup
+  can occur while EBSCO has a hosted PDF. Check the download endpoint and the record's
+  access options. Record a publisher link-out when the record shows “Linked Full Text”
+  with only an external link.
 - **Domain-aware cookies.** A real browser holds thousands of cookies. Sending all of them to
   one host returns **`400 Request Header Or Cookie Too Large`**. The cookie-jar route builds
   a per-domain `RequestsCookieJar` so requests sends only the target host's cookies.
@@ -445,10 +466,6 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
   VPN / on-campus batch list rather than retrying.
 - **Expect a low yield on paywalled batches.** One real batch: 62 paywalled papers → 8
   fetched. Plan around partial coverage.
-- **The EBSCO viewer changes.** If the resource-timings lookup stops finding a
-  `cds/retrieve` URL, check the viewer's network tab and the
-  `research.ebsco.com/api/researcher-edge-aggregator/v1/records/<id>/fulltext/pdf?...&intent=download`
-  JSON endpoint before rebuilding the flow.
 
 ## Environment Variables
 
