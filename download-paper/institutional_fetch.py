@@ -7,11 +7,19 @@
 #   "boto3",
 # ]
 # ///
-"""Fetch a paywalled PDF through the user's logged-in, visible Chrome (macOS).
+"""Fetch a paywalled PDF through the user's logged-in Chrome.
 
 The Chrome layer here is shared: `download_paper.py` imports it for its browser
-step, and this file's CLI uses it directly. Everything addresses ONE tab by its
-AppleScript `id`, so a run never touches the tab the user is working in.
+step, and this file's CLI uses it directly.
+
+Backends (selected automatically by `open_tab()`):
+  - OpenCode `browse` (preferred when installed and paired to the user's Chrome):
+    opens a dedicated background tab via `browse`, with zero focus steal, no
+    minimised worker window, no single-Chrome exclusivity, and in-page `handoff`
+    prompts for interactive sign-ins / bot checks.
+  - macOS AppleScript fallback (`ChromeTab`): addresses ONE tab in a minimised
+    worker window by its AppleScript `id` when `browse` is unavailable (or when
+    `DOWNLOAD_PAPER_BACKEND=applescript`).
 
 Routes:
   1. Navigate-then-fetch — point the tab at a PDF URL, wait until Chrome renders
@@ -28,8 +36,9 @@ Routes:
      domain-aware cookie jar exported from the browser.
 
 Prereqs: log in once at the publisher / EBSCO in your real Chrome (via your
-institution / OpenAthens); Chrome's *View ▸ Developer ▸ Allow JavaScript from
-Apple Events* enabled once. For route 3 also run `export-cookies` afterwards.
+institution / OpenAthens). Either OpenCode `browse` paired to Chrome, or (macOS
+fallback) Chrome's *View ▸ Developer ▸ Allow JavaScript from Apple Events*
+enabled once. For route 3 also run `export-cookies` afterwards.
 
 Usage:
   ./institutional_fetch.py interactive --doi-file dois.txt --out ./pdfs
@@ -61,6 +70,7 @@ import tempfile
 from urllib.parse import quote, urlparse
 
 import fcntl
+import itertools
 
 import requests
 
@@ -71,7 +81,14 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 #: Base64 characters read back per osascript call.
 CHUNK = 800_000
-#: Marker tab of the minimised Chrome window this skill works in.
+#: Base64 characters read back per page.evaluate call in OpenCode `browse`.
+#: MUST stay below 100,000: browse silently truncates page.evaluate strings at ~100k.
+BROWSE_CHUNK = 80_000
+#: Base64 characters accumulated per `browse execute` batch (~3.75 MB PDF bytes).
+#: Keeps QuickJS well below its ~15-18 MB OOM ceiling on large scanned PDFs/chapters.
+BROWSE_BATCH_CHARS = 5_000_000
+_GROUP_SEQ = itertools.count(1)
+#: Marker tab of the minimised Chrome window this skill works in (AppleScript fallback).
 WORKER_URL = "about:blank#download-paper-worker"
 WORKER_LOCK = CACHE / "chrome_worker.lock"
 
@@ -148,12 +165,392 @@ def _osa(script, timeout=90):
     return (r.stdout or "").strip(), (r.stderr or "").strip()
 
 
-def chrome_running():
-    """True when Chrome is already running. Never launches it."""
+def _applescript_chrome_running():
+    """True when macOS Google Chrome is already running. Never launches it."""
     if sys.platform != "darwin":
         return False
     out, _ = _osa('application "Google Chrome" is running', timeout=15)
     return out == "true"
+
+
+# ---------------------------------------------------------------------------
+# OpenCode `browse` driver (preferred when paired to Chrome).
+# ---------------------------------------------------------------------------
+def browse_bin():
+    """Path to the `browse` binary, or None if not installed."""
+    found = shutil.which("browse")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / "browse"
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else None
+
+
+def _browse_env():
+    """Environment for `browse` subprocesses.
+
+    Pins TMPDIR=/tmp so that if `browse` auto-starts its long-lived relay from an
+    agent harness with an ephemeral per-run TMPDIR (e.g. T3 Antigravity), the
+    relay's temp-file UID probe does not break once that run folder is deleted.
+    """
+    env = os.environ.copy()
+    env["TMPDIR"] = "/tmp"
+    return env
+
+
+def _run_browse(args, timeout=90, stdin_text=None):
+    exe = browse_bin()
+    if not exe:
+        raise ChromeError("OpenCode `browse` binary not found")
+    try:
+        r = subprocess.run(
+            [exe, *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_browse_env(),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise ChromeError(f"browse {args[0]} timed out after {timeout}s") from e
+    except OSError as e:
+        raise ChromeError(f"could not run browse: {e}") from e
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+
+def browse_connected():
+    """True when OpenCode `browse` is installed, enabled, and paired to a live browser."""
+    backend = os.environ.get("DOWNLOAD_PAPER_BACKEND", "auto").strip().lower()
+    if backend == "applescript":
+        return False
+    if not browse_bin():
+        return False
+    try:
+        rc, out, _ = _run_browse(["status", "--json"], timeout=10)
+    except ChromeError:
+        return False
+    if rc != 0 or not out:
+        return False
+    try:
+        info = json.loads(out)
+    except ValueError:
+        return False
+    return bool(info.get("connected"))
+
+
+def chrome_running():
+    """True when either OpenCode `browse` is connected or macOS Chrome is running."""
+    if browse_connected():
+        return True
+    if os.environ.get("DOWNLOAD_PAPER_BACKEND", "auto").strip().lower() == "browse":
+        return False
+    return _applescript_chrome_running()
+
+
+def _format_js_result(raw):
+    """Normalise `browse eval` JSON stdout to match ChromeTab.js() string semantics."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    try:
+        val = json.loads(raw)
+    except ValueError:
+        return raw
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return val
+    return json.dumps(val)
+
+
+def _extract_sentinel_json(stdout, marker):
+    """Find the JSON object carrying `marker` in `browse execute` output."""
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get(marker):
+            return obj
+    return None
+
+
+class BrowseTab:
+    """A dedicated background tab driven via a local OpenCode `browse` CLI relay.
+
+    Implements the same interface as `ChromeTab` so `download_paper.py` and
+    `institutional_fetch.py` routes work unchanged without AppleScript locks,
+    minimised worker windows, or focus theft. Note: `read_pdf_bytes` reads files
+    written by `files.write`, so the `browse` relay must run on this machine.
+    """
+
+    def __init__(self, tab_id=None, group=None):
+        self.id = tab_id
+        self.group = group or f"download-paper-{os.getpid()}-{next(_GROUP_SEQ)}"
+
+    def __enter__(self):
+        req = {
+            "action": "new",
+            "url": "about:blank",
+            "group": self.group,
+            "keepOpen": True,
+        }
+        browser = os.environ.get("DOWNLOAD_PAPER_BROWSE_BROWSER", "").strip()
+        if browser:
+            req["browser"] = browser
+        rc, out, err = _run_browse(["tabs", "--json", json.dumps(req)], timeout=30)
+        if rc != 0:
+            raise ChromeError(err or out or "browse tabs new failed")
+        try:
+            tab_id = json.loads(out).get("tab")
+        except ValueError as e:
+            raise ChromeError(f"unexpected browse tabs output: {out[:160]}") from e
+        if tab_id is None:
+            raise ChromeError(f"browse did not return a tab id: {out[:160]}")
+        self.id = tab_id
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        if self.id is not None:
+            tid, self.id = self.id, None
+            closed_group = False
+            try:
+                rc, _, _ = _run_browse(
+                    ["tabs", "--json", json.dumps({"action": "close", "group": self.group})],
+                    timeout=15,
+                )
+                closed_group = rc == 0
+            except ChromeError:
+                pass
+            if not closed_group:
+                try:
+                    _run_browse(["tabs", "--json", json.dumps({"action": "close", "tab": tid})], timeout=15)
+                except ChromeError:
+                    pass
+
+    def group_tab_ids(self):
+        """Numeric/string tab ids currently belonging to this run's tab group."""
+        try:
+            rc, out, _ = _run_browse(
+                ["tabs", "--json", json.dumps({"action": "list", "group": self.group})],
+                timeout=15,
+            )
+        except ChromeError:
+            return [self.id] if self.id is not None else []
+        if rc != 0 or not out:
+            return [self.id] if self.id is not None else []
+        try:
+            tabs = json.loads(out).get("tabs", [])
+        except ValueError:
+            return [self.id] if self.id is not None else []
+        ids = [t.get("tab") for t in tabs if isinstance(t, dict) and t.get("tab") is not None]
+        if self.id is not None and self.id not in ids:
+            ids.insert(0, self.id)
+        return ids
+
+    def minimise(self):
+        """Background tabs never steal focus, so nothing needs minimising."""
+
+    def javascript_allowed(self):
+        return True
+
+    def js(self, code, timeout=90):
+        """Evaluate JavaScript in this tab and return its result as a string.
+
+        Retries once when a delayed redirect navigates the page mid-eval.
+        """
+        if self.id is None:
+            raise ChromeError("browse tab is closed")
+        payload = json.dumps({
+            "tab": self.id,
+            "expression": code,
+            "timeout": int(timeout * 1000),
+        })
+        for attempt in range(2):
+            rc, out, err = _run_browse(["eval", "--json", payload], timeout=timeout + 10)
+            if rc == 0:
+                return _format_js_result(out)
+            msg = (err or out or "browse eval failed")
+            low = msg.lower()
+            if attempt == 0 and ("navigated" in low or "execution context was destroyed" in low):
+                time.sleep(1)
+                continue
+            raise ChromeError(msg)
+
+    def js_soft(self, code, timeout=90):
+        try:
+            return self.js(code, timeout)
+        except ChromeError:
+            return ""
+
+    def nav(self, url, timeout=45):
+        """Navigate this background tab to `url`."""
+        if self.id is None:
+            raise ChromeError("browse tab is closed")
+        payload = json.dumps({"tab": self.id, "url": url})
+        try:
+            rc, out, err = _run_browse(["navigate", "--json", payload], timeout=timeout)
+        except ChromeError as e:
+            # Slow publisher redirects or bot checks may still be loading; let wait_* poll.
+            if "timed out" in str(e).lower():
+                return
+            raise
+        if rc != 0:
+            msg = err or out or "browse navigate failed"
+            low = msg.lower()
+            # Only slow-load timeouts and page-level net::ERR_* are non-fatal;
+            # closed/missing tabs ("isn't a browse tab", etc.) must fail fast.
+            if "timeout" in low or "timed out" in low or "net::err_" in low:
+                return
+            raise ChromeError(msg)
+
+    def wait_for_pdf(self, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.js_soft("document.contentType") == "application/pdf":
+                return True
+            time.sleep(1)
+        return False
+
+    def wait_for_load(self, timeout=20, off_host=None):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            state = self.js_soft("document.readyState+'|'+location.hostname")
+            ready, _, host = state.partition("|")
+            if ready == "complete" and host and host != off_host:
+                return True
+            time.sleep(1)
+        return False
+
+    def wait_for_js(self, code, timeout=20, blank=("", "NONE")):
+        deadline = time.time() + timeout
+        while True:
+            got = self.js_soft(code)
+            if got not in blank:
+                return got
+            if time.time() >= deadline:
+                return None
+            time.sleep(1)
+
+    def _exec_sentinel(self, script, timeout=60):
+        payload = json.dumps({
+            "tab": self.id,
+            "timeoutMs": int(timeout * 1000),
+            "code": script,
+        })
+        try:
+            rc, out, _ = _run_browse(["execute", "--json", payload], timeout=timeout + 15)
+        except ChromeError:
+            return None
+        if rc != 0:
+            return None
+        return _extract_sentinel_json(out, "__browse_pdf__")
+
+    def read_pdf_bytes(self, timeout=60):
+        """Fetch PDF bytes same-origin, batched from Python to avoid QuickJS OOM.
+
+        Step 1 fetches the PDF in the tab's isolated world and stores base64 on
+        `globalThis.__browse_pdf_b64`. Step 2 reads it in <=BROWSE_BATCH_CHARS
+        batches (each batch slicing <=BROWSE_CHUNK chars per page.evaluate call,
+        staying safely under browse's 100k eval truncation cap and QuickJS's
+        ~15-18 MB OOM ceiling). Step 3 always deletes the in-page buffer.
+        """
+        if self.id is None:
+            return None
+        fetch_script = """
+const meta = await page.evaluate(async () => {
+  const r = await fetch(location.href, { credentials: "include" });
+  if (!r.ok) return { error: "HTTP " + r.status };
+  const buf = new Uint8Array(await r.arrayBuffer());
+  if (buf.length < 4 || buf[0] !== 0x25 || buf[1] !== 0x50 || buf[2] !== 0x44 || buf[3] !== 0x46) {
+    return { error: "not-pdf" };
+  }
+  let s = "";
+  for (let i = 0; i < buf.length; i += 0x8000) {
+    s += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  }
+  globalThis.__browse_pdf_b64 = btoa(s);
+  return { total: globalThis.__browse_pdf_b64.length };
+});
+return { __browse_pdf__: true, ...(meta || { error: "empty" }) };
+"""
+        meta = self._exec_sentinel(fetch_script, timeout=timeout)
+        if not meta or meta.get("error") or not meta.get("total"):
+            return None
+        total = int(meta["total"])
+        b64_parts = []
+        stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
+        try:
+            for batch_idx, start in enumerate(range(0, total, BROWSE_BATCH_CHARS)):
+                end = min(start + BROWSE_BATCH_CHARS, total)
+                fname = f"download-paper-{stamp}-{batch_idx}.b64"
+                batch_script = f"""
+const parts = [];
+for (let off = {start}; off < {end}; off += {BROWSE_CHUNK}) {{
+  const len = Math.min({BROWSE_CHUNK}, {end} - off);
+  const slice = await page.evaluate(([o, l]) => globalThis.__browse_pdf_b64.slice(o, o + l), [off, len]);
+  if (typeof slice !== "string" || slice.length !== len) {{
+    return {{ __browse_pdf__: true, error: "chunk-failed" }};
+  }}
+  parts.push(slice);
+}}
+const path = await files.write({json.dumps(fname)}, parts.join(""));
+return {{ __browse_pdf__: true, path }};
+"""
+                info = self._exec_sentinel(batch_script, timeout=timeout)
+                if not info or not info.get("path"):
+                    return None
+                tmp_path = Path(info["path"])
+                try:
+                    b64_parts.append(tmp_path.read_text(encoding="ascii"))
+                except Exception:
+                    return None
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            joined = "".join(b64_parts)
+            if len(joined) != total:
+                return None
+            try:
+                return base64.b64decode(joined)
+            except Exception:
+                return None
+        finally:
+            self.js_soft("delete globalThis.__browse_pdf_b64; 1", timeout=10)
+
+    def handoff(self, message, timeout=300):
+        """Show an in-page handoff card on this tab and wait until the user clicks Continue."""
+        if self.id is None:
+            raise ChromeError("browse tab is closed")
+        payload = json.dumps({
+            "tab": self.id,
+            "message": message,
+            "timeoutSeconds": max(1, int(timeout)),
+        })
+        try:
+            rc, out, err = _run_browse(["handoff", "--json", payload], timeout=timeout + 30)
+        except ChromeError:
+            return "timeout"
+        # `browse handoff` exits non-zero on timeout/cancel while still emitting JSON outcome.
+        for text in (out, err):
+            if not text:
+                continue
+            try:
+                outcome = json.loads(text).get("outcome")
+                if outcome:
+                    return outcome
+            except ValueError:
+                pass
+        if rc == 0 and "continued" in out.lower():
+            return "continued"
+        return "error"
 
 
 def _esc_js(js):
@@ -383,6 +780,17 @@ class ChromeTab:
             return None
 
 
+def open_tab(prefer_browse=None):
+    """Return the active browser tab context manager (`BrowseTab` when paired, else `ChromeTab`)."""
+    backend = os.environ.get("DOWNLOAD_PAPER_BACKEND", "auto").strip().lower()
+    use_browse = browse_connected() if prefer_browse is None else bool(prefer_browse)
+    if backend == "browse":
+        if not use_browse:
+            raise ChromeError("DOWNLOAD_PAPER_BACKEND=browse, but OpenCode `browse` is not connected")
+        return BrowseTab()
+    return BrowseTab() if use_browse else ChromeTab()
+
+
 def nav_then_fetch(tab, url, timeout=20):
     """PDF bytes for `url` read through the browser, or None."""
     tab.nav(url)
@@ -540,15 +948,18 @@ def focus_script(tab_id=""):
             'end tell')
 
 
-def notify(message, tab_id=""):
-    """A macOS notification; clicking it brings the waiting Chrome tab to the front.
+def notify(message, tab_id="", activate_chrome=False):
+    """A macOS notification; clicking it brings Chrome (or the worker tab) to the front.
 
     Uses terminal-notifier (Homebrew) for the click action; plain `display
     notification` is the fallback, whose click opens Script Editor instead.
     """
+    if sys.platform != "darwin":
+        return
     notifier = shutil.which("terminal-notifier") or "/opt/homebrew/bin/terminal-notifier"
     if os.path.exists(notifier):
-        command = "osascript -e " + shlex.quote(focus_script(tab_id))
+        script = 'tell application "Google Chrome" to activate' if activate_chrome else focus_script(tab_id)
+        command = "osascript -e " + shlex.quote(script)
         subprocess.run([notifier, "-title", "download-paper", "-message", message,
                         "-sound", "Glass", "-group", "download-paper",
                         "-execute", command], capture_output=True)
@@ -563,7 +974,7 @@ def show_worker(tab_id=""):
 
 
 def hold_for_user(tab, wait, log, what=""):
-    """If the tab needs a sign-in or bot check, show it and wait until it clears.
+    """If the tab needs a sign-in or bot check, hand off / show it and wait until it clears.
 
     Returns False only when the wait ran out with the page still blocked.
     """
@@ -571,7 +982,33 @@ def hold_for_user(tab, wait, log, what=""):
     if not why:
         return True
     here = tab.js_soft("location.href")
-    log(f"  waiting up to {wait}s for you: {why} in the Chrome window ({here[:100]})")
+    if isinstance(tab, BrowseTab):
+        # Give self-clearing bot checks ("Just a moment...") a brief grace window
+        # before interrupting the user with a handoff card + system notification.
+        if why == "bot check":
+            grace_end = time.time() + min(wait, 12)
+            while time.time() < grace_end:
+                time.sleep(2)
+                why = needs_user(tab)
+                if not why:
+                    log("  bot check cleared on its own, continuing")
+                    return True
+        log(f"  waiting up to {wait}s for you: {why} in Chrome ({here[:100]})")
+        alert = f"{why.capitalize()} needed in Chrome{(' for ' + what) if what else ''}"
+        notify(alert, activate_chrome=True)
+        msg = f"{why.capitalize()} needed{(' for ' + what) if what else ''}. Complete it here, then click Continue."
+        outcome = tab.handoff(msg, timeout=wait)
+        if outcome == "continued":
+            time.sleep(2)
+        if not needs_user(tab):
+            log("  cleared, continuing")
+            return True
+        if outcome != "continued":
+            log(f"  {why} handoff ended ({outcome})")
+        else:
+            log(f"  {why} still present after Continue")
+        return False
+    log(f"  waiting up to {wait}s for you: {why} in Chrome ({here[:100]})")
     show_worker(tab.id)
     notify(f"{why.capitalize()} needed in Chrome{(' for ' + what) if what else ''}", tab.id)
     deadline = time.time() + wait
@@ -646,8 +1083,40 @@ def ebsco_attempt(doi, tab, save, wait, profile, log, via=""):
 
 
 def manual_attempt(doi, tab, save, wait, start_url, log):
-    """The user finds the PDF; any PDF in the worker window that is this paper is kept."""
+    """The user finds the PDF; any verified PDF opened for this paper is kept."""
     tab.nav(start_url)
+    if isinstance(tab, BrowseTab):
+        log(f"  no PDF found; open the PDF for {doi} in Chrome (this tab or a popup from it) and click Continue (up to {wait}s)")
+        notify(f"Open the PDF for {doi} in Chrome", activate_chrome=True)
+        rejected, deadline = set(), time.time() + wait
+        while time.time() < deadline:
+            remaining = max(1, int(deadline - time.time()))
+            outcome = tab.handoff(
+                f"Open the PDF for {doi} (here or via a link from this tab), then click Continue.",
+                timeout=remaining,
+            )
+            found_any_pdf = False
+            for tid in tab.group_tab_ids():
+                cand = tab if tid == tab.id else BrowseTab(tab_id=tid, group=tab.group)
+                url = cand.js_soft("document.contentType=='application/pdf'?location.href:''")
+                if not url or url in rejected:
+                    continue
+                found_any_pdf = True
+                data = cand.read_pdf_bytes()
+                if not data or data[:4] != b"%PDF":
+                    continue
+                if save(data):
+                    log("  captured the PDF you opened")
+                    return True
+                rejected.add(url)
+                log("  that PDF is not this paper; still waiting")
+            if outcome != "continued":
+                log(f"  manual handoff ended ({outcome})")
+                return False
+            if not found_any_pdf:
+                log("  no PDF tab found in the group yet; still waiting")
+        log(f"  nothing captured within {wait}s")
+        return False
     log(f"  no PDF found; open it in the Chrome window (any tab of it) within {wait}s")
     show_worker(tab.id)
     notify(f"Open the PDF for {doi} in the Chrome window", tab.id)
@@ -756,7 +1225,7 @@ def run_interactive(args):
         if done(doi):
             log(f"== {doi}\n  already present")
             print(out_of(doi), flush=True)
-    with ChromeTab() as tab:
+    with open_tab() as tab:
         if not tab.javascript_allowed():
             raise SystemExit("Turn on View > Developer > Allow JavaScript from Apple Events in Chrome.")
         for label, step in passes:
@@ -849,12 +1318,12 @@ def main():
 
     data = None
     if args.ebsco:
-        with ChromeTab() as tab:
+        with open_tab() as tab:
             data = fetch_ebsco(tab, args.doi, profile, all_db=args.all_db)
     else:
         data = fetch_direct(args.doi)
         if data is None and profile and chrome_running():
-            with ChromeTab() as tab:
+            with open_tab() as tab:
                 data = fetch_ebsco(tab, args.doi, profile, all_db=args.all_db)
     if not data:
         raise SystemExit(1)

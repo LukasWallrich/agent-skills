@@ -1,7 +1,7 @@
 ---
 name: download-paper
 description: Download and verify academic PDFs by DOI, reuse Zotero and private caches, and add individually requested papers to Zotero. Use when a paper's content is needed or a scholarly claim must be checked. Supports open-access and entitled browser routes.
-allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(*chrome_cdp_download.py*), Bash(pdftotext*), Bash(*uvx browser-use*), Bash(*browser-use*), Bash(osascript*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), t3-code_preview_*
+allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(*chrome_cdp_download.py*), Bash(pdftotext*), Bash(browse*), Bash(osascript*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), t3-code_preview_*, mcp__browse__*
 ---
 
 # Download & Verify Academic Papers
@@ -55,18 +55,13 @@ moves on to the next candidate.
 
 **What the Chrome step needs** (it logs one line and skips when any of these is missing):
 
-- macOS, with Google Chrome already running and at least one window open
-- No second `Google Chrome.app` instance running (Playwright's own Chromium is fine)
-- Chrome signed in to the publisher or EBSCO through the user's institution / OpenAthens
-- *View ▸ Developer ▸ Allow JavaScript from Apple Events* switched on once
+- **Preferred (OpenCode `browse`)**: `browse` installed and paired to your running `Default` Chrome signed in to the publisher or EBSCO. Opens a dedicated background tab with zero focus steal, works alongside other Chrome instances, and uses in-page `handoff` cards in `interactive` mode. Set `DOWNLOAD_PAPER_BACKEND=applescript` to force the legacy path.
+- **macOS AppleScript fallback** (when `browse` is absent or disconnected): Google Chrome already running with at least one window open, no second `Google Chrome.app` instance running, and *View ▸ Developer ▸ Allow JavaScript from Apple Events* switched on once.
 - `INSTITUTION_EBSCO_PROFILE` set to the library's EBSCO cluster id, for the EBSCO candidate
 
-The step works in one tab of its own minimised Chrome window, marked by an
-`about:blank#download-paper-worker` tab, and navigates from inside the page, because
-AppleScript's `make new tab` and `set URL` restore a minimised window. Runs queue on a lock.
-Apple Events reach only the newest `Google Chrome.app` instance, so the step waits while
-another one is running, for example one Playwright launched with `executablePath`. Point
-Playwright at its own Chromium to avoid stalling this.
+When falling back to AppleScript, the step works in one tab of its own minimised Chrome
+window (`about:blank#download-paper-worker`) and queues runs on a lock. Under `browse`,
+each run gets its own background tab and closes it on exit.
 
 Options:
 
@@ -288,18 +283,22 @@ For papers the routes above miss, or when sign-ins and bot checks need a person 
 $SKILL_DIR/institutional_fetch.py interactive --doi-file failed.txt --out ./pdfs [--sep=--] [--wait 300]
 ```
 
-It drives the user's own Chrome profile through Apple Events (in the minimised worker window),
-so sign-ins persist there. Sources run as passes over the whole batch, because OpenAthens holds
-one institution's session at a time: the publisher via `INSTITUTION_OPENATHENS_DOMAIN`, then
-EBSCOhost (`INSTITUTION_EBSCO_PROFILE`, reached through that institution's redirector), then the
-publisher via each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated), then the user.
-APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
+It drives your running Chrome profile via OpenCode `browse` (falling back to macOS Apple
+Events in a minimised worker window when `browse` is absent), so sign-ins persist there.
+Sources run as passes over the whole batch, because OpenAthens holds one institution's
+session at a time: the publisher via `INSTITUTION_OPENATHENS_DOMAIN`, then EBSCOhost
+(`INSTITUTION_EBSCO_PROFILE`, reached through that institution's redirector), then the
+publisher via each institution in `INSTITUTION_OPENATHENS_EXTRA` (comma-separated), then
+the user. APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
 
-At a sign-in page or a bot check the worker window comes to the front, a notification is posted
-(click it to jump to the tab; needs `brew install terminal-notifier`) and the run waits up to
-`--wait` seconds. In the last pass the window opens on `INSTITUTION_OPENURL` (a catalogue OpenURL
-resolver with `{doi}`) or the DOI, and the first PDF the user opens in that window that passes the
-identity check is saved. Run it in the background and tell the user before it starts.
+Under `browse`, self-clearing bot checks get a short grace poll before alerting; when human
+action is needed, the script posts a macOS notification (`brew install terminal-notifier`)
+and shows an in-page **Continue** handoff card on the background tab. In the last pass the
+tab opens on `INSTITUTION_OPENURL` (a catalogue OpenURL resolver with `{doi}`) or the DOI,
+and after **Continue** the script inspects every tab in the run's tab group (including
+`target="_blank"` popups) and saves the first PDF that passes the identity check. Under the
+AppleScript fallback, the worker window comes to the front and polls every tab in that
+window. Run `interactive` in the background and tell the user before it starts.
 
 ### Springer's own picker (only if entitled)
 
@@ -367,18 +366,23 @@ with an HTML check page even with valid session cookies. Keep the download in th
 ### 3c: Read the paper off the page
 
 When no PDF exists to download (a landing page with the full text in HTML, an
-Academia.edu or ResearchGate record), read the content instead. `browser-use --browser
-real` drives the user's Chrome and returns structured page content — abstract, key
-findings, figure captions, references — which is often enough for claim verification.
+Academia.edu or ResearchGate record), read the content instead. OpenCode `browse` (the
+`browse` MCP or `~/.local/bin/browse` CLI) drives your running `Default` Chrome in a
+background tab without stealing focus and returns compact structured snapshots — abstract,
+key findings, figure captions, references — which is often enough for claim verification.
 
 ```bash
-uvx browser-use --browser real open "PAPER_URL"
-uvx browser-use state          # structured page content; repeat after `scroll down`
-uvx browser-use close          # always close when done
+browse execute --file - <<'JS'
+try {
+  await page.goto("PAPER_URL");
+  return await snapshot();
+} finally {
+  await page.close();
+}
+JS
 ```
 
-`browser-use` is unreliable against heavy JS apps such as the EBSCO viewer: `state` and
-`eval` come back empty there. Use it for ordinary publisher pages.
+Always close any tab you opened (`page.close()` or `browse tabs close --tab <id>`).
 
 ### 3d: Run one route on its own
 

@@ -257,8 +257,9 @@ class FakeTab:
 def browser(monkeypatch):
     """A Chrome that is running, serves canned bytes, and records the walk."""
     monkeypatch.setattr(dp.sys, "platform", "darwin")
+    monkeypatch.setattr(dp.chrome, "browse_connected", lambda: False)
     monkeypatch.setattr(dp.chrome, "chrome_running", lambda: True)
-    monkeypatch.setattr(dp.chrome, "ChromeTab", FakeTab)
+    monkeypatch.setattr(dp.chrome, "open_tab", lambda prefer_browse=None: FakeTab())
     monkeypatch.setattr(dp.chrome, "pdf_urls", lambda doi: [PUBLISHER_URL])
     monkeypatch.setattr(dp.chrome, "landing_pdf_urls", lambda tab, doi: [])
     seen = []
@@ -311,9 +312,10 @@ def test_chrome_refuses_a_truncated_preview(browser, monkeypatch, tmp_path):
 
 def test_step_is_skipped_when_chrome_is_not_running(monkeypatch, tmp_path):
     monkeypatch.setattr(dp.sys, "platform", "darwin")
+    monkeypatch.setattr(dp.chrome, "browse_connected", lambda: False)
     monkeypatch.setattr(dp.chrome, "chrome_running", lambda: False)
-    monkeypatch.setattr(dp.chrome, "ChromeTab",
-                        lambda: pytest.fail("Chrome must not be touched"))
+    monkeypatch.setattr(dp.chrome, "open_tab",
+                        lambda **kw: pytest.fail("Chrome must not be touched"))
 
     assert dp.browser_download("10.1/x", [], str(tmp_path / "part.pdf"),
                                "A Title", "1-9", "") is None

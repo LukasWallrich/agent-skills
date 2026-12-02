@@ -638,16 +638,17 @@ def accept_bytes(data, tmp_path, doi, title, pages, label):
 
 
 def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile):
-    """Walk the browser candidates in the worker window's tab. Returns the URL kept."""
-    if sys.platform != "darwin":
-        log("The Chrome step is macOS only, skipping")
+    """Walk the browser candidates in a background Chrome tab. Returns the URL kept."""
+    use_browse = chrome.browse_connected()
+    if sys.platform != "darwin" and not use_browse:
+        log("The Chrome step needs OpenCode browse or macOS Chrome, skipping")
         return None
-    if not chrome.chrome_running():
+    if not use_browse and not chrome.chrome_running():
         log("Google Chrome is not running, skipping the Chrome step")
         return None
 
     try:
-        with chrome.ChromeTab() as tab:
+        with chrome.open_tab(prefer_browse=use_browse) as tab:
             if not tab.javascript_allowed():
                 log(JS_MENU_HINT)
                 return None
