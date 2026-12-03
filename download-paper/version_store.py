@@ -28,7 +28,7 @@ LEVELS = {"issue": {pv.PUBLISHED}, "published": {pv.PUBLISHED},
           "accepted": {pv.PUBLISHED, pv.IN_PRESS, pv.ACCEPTED}}
 CHOICES = ["any", "accepted", "in_press", "published", "issue"]
 VERSION_HELP = ("The least version accepted: any (default; published preferred, anything else is "
-                "returned with a warning), accepted, in_press (proofs and articles in press), published "
+                "returned with a warning), accepted, in_press (still being edited: proofs), published "
                 "(the version of record) or issue (the version of record with its volume printed)")
 
 

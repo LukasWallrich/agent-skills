@@ -107,8 +107,8 @@ Where the version matters (checking errors, quoting page numbers, comparing vers
 |---|---|
 | `any` | default; everything, best first |
 | `accepted` | also identified accepted manuscripts |
-| `in_press` | also proofs and articles in press |
-| `published` | the version of record, including typeset online-first articles with no volume or a placeholder for it |
+| `in_press` | also versions still being edited: proofs and unedited early-access versions |
+| `published` | the version of record, including typeset articles that only wait for their volume (online first, Elsevier's "article in press" and "xxx (xxxx) xxx") |
 | `issue` | the version of record with its volume printed |
 
 Nothing unknown meets a requirement. Copies that do not are kept in the cache under their flag for

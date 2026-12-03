@@ -7,8 +7,9 @@
 
 Judges the text of the first three pages and the page count against the Crossref record.
 `published` is the version of record in NISO's sense (RP-8-2008): content fixed by every
-publishing process except compiling the issue. Proofs and articles in press are `in_press`;
-a typeset online-first copy with stand-ins for volume and pages ("Vol. 0(0) 1-12") is `published`.
+publishing process except compiling the issue, so a typeset copy that only waits for its volume and pages ("Vol. 0(0) 1-12",
+Elsevier's "xxx (xxxx) xxx") is `published`. `in_press` means still being edited: proofs and unedited
+early-access versions.
 Only positive evidence gives `published`; anything else is another label or `unknown`.
 
 Identity is a separate check: this module assumes the PDF is the paper, and only refuses
@@ -26,7 +27,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 # Raise on any rule change: a stored verdict counts only under the number that made it.
-RULES = 4
+RULES = 5
 
 PUBLISHED, IN_PRESS, ACCEPTED, MANUSCRIPT, PREPRINT = (
     "published", "in_press", "accepted_manuscript", "manuscript", "preprint")
@@ -120,11 +121,14 @@ MAYBE_PREPRINT = re.compile(
 MAYBE_ACCEPTED = re.compile(
     r"peer reviewed (?:version|manuscript)\b|version of record (?:is|can be|may be|will be) (?:available|found|accessed)"
     r"|may differ from the (?:original|version)|accepted article\b|this manuscript was accepted")
+# Still being edited.
 IS_IN_PRESS = re.compile(
-    r"article in press|in press corrected proof|\bcorrected proofs?\b|\buncorrected (?:page )?proofs?\b"
-    r"|page proof instructions|this is a (?:page )?proof\b(?! of)|author ?s? proof\b|cite this article in press as|proof copy"
-    r"|\btapraid\d|\bapa nlm\b"
-    r"|xxx xxxx xxx|\bx{3,4} (?:19|20)\d\d x{3}|unedited version of this (?:article|manuscript)")
+    r"\buncorrected (?:page )?proofs?\b|\bno of pages \d+ model 5"
+    r"|page proof instructions|this is a (?:page )?proof\b(?! of)|author ?s? proof\b|proof copy"
+    r"|\btapraid\d|\bapa nlm\b|unedited version of this (?:article|manuscript)")
+# Edited, but not yet in a volume. Elsevier's wording for corrected proofs: five of them had the final version's text.
+NOT_IN_VOLUME = re.compile(
+    r"article in press|\bcorrected proofs?\b|cite this article in press as|\bx{3} x{4} x{3}|\bx{3} (?:19|20)\d\d\b")
 # Author queries: a leftover one does not make a final article a proof, but a copy without volume and pages is one.
 PROOF_MARK = re.compile(r"\baq ?(?:\d|au)\b|\bauthor quer(?:y|ies)\b")
 # Line numbers a submission system or a proof prints down the margin.
@@ -288,6 +292,9 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
     final = (volume_near or volume_word) and page_label and fits
     nature_early = nature and any(NATURE_PLACEHOLDER.search(squeeze(p)) for p in pages_text[covers:])
     placeholder = next((m[0] for p in body_pages if (m := PLACEHOLDER.search(p[:900]))), None)
+    if not placeholder and (waiting := NOT_IN_VOLUME.search(" ".join(body_pages[:2]))):
+        placeholder = waiting[0]
+    # Older ScienceDirect files keep an "Article in press" header above the final volume and pages.
     placeholder = None if final else placeholder or ("Nature without a volume" if nature_early else None)
     too_long = bool(expected and page_count and page_count > expected + (
         MAX_APPENDED if own_doi and (footer or nature_early) else MAX_COVERS))
@@ -319,8 +326,7 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
     if sum(bool(MARGIN_NUMBERS.search(p) and PAGE_OF.search(p)) for p in pages) >= 2:
         return _verdict(MANUSCRIPT, ["submission system's line and page numbers"] + positive)
     in_press = IS_IN_PRESS.search(front)
-    # Older ScienceDirect files keep an "Article in press" header above the final volume and pages.
-    if in_press and not (in_press[0] == "article in press" and volume_near and page_label and fits):
+    if in_press:
         return _verdict(IN_PRESS, [f"says '{in_press[0][:80]}'"] + positive)
     if "uncorrectedproof" in squeezed:  # a diagonal watermark comes out in fragments
         return _verdict(IN_PRESS, ["watermark 'uncorrected proof'"] + positive)
@@ -343,8 +349,10 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
             return _verdict(UNKNOWN, note + ["made with author software"])
         if own_doi and (issn or history or fits or nature_early):
             proof = PROOF_MARK.search(everything) or MARGIN_NUMBERS.search(everything)
-            if proof or (cover and not fits):
-                return _verdict(IN_PRESS, note + ([f"proof mark '{proof[0][:20]}'"] if proof else ["cover sheet"]), "online_first")
+            if proof:
+                return _verdict(IN_PRESS, note + [f"proof mark '{proof[0][:20]}'"], "online_first")
+            if cover and not (fits or issn):
+                return _verdict(UNKNOWN, note + ["cover sheet"], "online_first")
             return _verdict(PUBLISHED, note + (["cover sheet"] if cover else []), "online_first")
     # SAGE numbers an online-first article from 1 ("1-12 (c) The Author(s)") until it is in an issue.
     from_one = bool(expected) and start != "1" and bool(

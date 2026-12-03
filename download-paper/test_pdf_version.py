@@ -47,9 +47,9 @@ def test_too_many_pages_is_unknown():
     ("Preprint (not copyedited or formatted)", "accepted_manuscript"),
     ("NBER Working Paper Series\nWorking Paper 1234", "preprint"),
     ("This paper has not been peer reviewed.", "preprint"),
-    ("In press, corrected proof", "in_press"),
+    ("We are providing an unedited version of this manuscript to give early access. Article in Press", "in_press"),
+    ("PAIN 9185 No. of Pages 9, Model 5G", "in_press"),
     ("UNCORRECTED PROOF", "in_press"),
-    ("Please cite this article in press as: Doe, J.", "in_press"),
 ])
 def test_statement_about_the_file_overrides_layout(statement, expected):
     assert version(statement + "\n" + TYPESET) == expected
@@ -104,9 +104,17 @@ def test_online_first_is_published_with_its_stage():
     assert (verdict["version"], verdict["stage"]) == ("published", "online_first")
 
 
-def test_in_press_file_is_not_upgraded_by_later_crossref_volume():
+@pytest.mark.parametrize("header", ["ARTICLE IN PRESS\nJournal of Testing xxx (xxxx) xxx", "Journal of Testing xxx (2020) 101630",
+                                    "Please cite this article in press as: Doe, J.", "In press, corrected proof"])
+def test_edited_article_waiting_for_its_volume_is_online_first(header):
+    verdict = judge(header + "\n" + TYPESET.replace("12, 101-116", ""))
+    assert (verdict["version"], verdict["stage"]) == ("published", "online_first")
+    assert version(header + "\n" + TYPESET.replace("12, 101-116", ""), creator="Microsoft Word") == "unknown"
+
+
+def test_article_in_press_is_not_the_issue_version_after_crossref_adds_the_volume():
     first = "ARTICLE IN PRESS\nJournal of Testing xxx (xxxx) xxx\n" + TYPESET.replace("12, 101-116", "")
-    assert version(first) == "in_press"
+    assert judge(first)["stage"] == "online_first"
 
 
 def test_wrong_title_is_never_published():
@@ -141,7 +149,7 @@ def test_office_software_needs_the_journals_layout():
 def test_final_elsevier_file_with_a_leftover_in_press_header():
     meta = {**META, "page": "101-116"}
     assert version("ARTICLE IN PRESS\n" + TYPESET, meta=meta) == "published"
-    assert version("ARTICLE IN PRESS\n" + TYPESET.replace("(2020) 12, 101-116", "xxx (xxxx) xxx"), meta=meta) == "in_press"
+    assert version("ARTICLE IN PRESS\n" + TYPESET.replace("(2020) 12, 101-116", "xxx (xxxx) xxx"), meta=meta) == "published"
 
 
 @pytest.mark.parametrize("first", ["Appendix S1\nArticles that measure memory", "Supplemental Appendix A\nInclusion criteria",
@@ -297,3 +305,10 @@ def test_submission_system_pdf():
 
 def test_proof_of_concept_is_not_a_proof():
     assert version(TYPESET + "This is a proof-of-concept study.") == "published"
+
+
+def test_placeholder_copy_behind_a_cover_sheet():
+    cover = "Delft University of Technology\nCitation for published version\n" + FILLER
+    meta = {k: v for k, v in META.items() if k not in ("volume", "page")}
+    assert pv.judge([cover, EARLY + "ISSN 1234-5678", FILLER], 17, meta, DOI)["version"] == "published"
+    assert pv.judge([cover, EARLY, FILLER], 17, meta, DOI)["version"] == "unknown"
