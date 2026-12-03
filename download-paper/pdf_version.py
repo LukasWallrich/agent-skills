@@ -25,7 +25,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 # Raise on any rule change: a stored verdict counts only under the number that made it.
-RULES = 2
+RULES = 3
 
 PUBLISHED, IN_PRESS, ACCEPTED, MANUSCRIPT, PREPRINT = (
     "published", "in_press", "accepted_manuscript", "manuscript", "preprint")
@@ -37,6 +37,7 @@ PREPRINT_HOSTS = ("osf.io", "psyarxiv.com", "ssrn.com", "arxiv.org", "biorxiv.or
                   "researchsquare.com", "preprints.org", "edarxiv.org", "nber.org", "repec.org")
 MIN_TEXT = 400          # characters on three pages below which a PDF counts as unreadable
 MAX_COVERS = 3          # pages a copy may add to the printed range (covers, a blank)
+SHORT_PAGE = 1200       # characters below which a first page can be only a citation of the article
 MAX_APPENDED = 40       # pages Nature journals add online (Methods, Extended Data, reporting summary)
 TITLE_MIN = 0.7         # share of title words needed on the first two pages
 
@@ -66,6 +67,7 @@ COVER = re.compile(
     r"|see discussions stats and author profiles|submit your article to this journal|full terms and conditions of (?:access|use)"
     r"|terms of use (?:this|article)|scholar ?works|dspace|general rights copyright|academic repository|white rose|core ac uk"
     r"|this (?:is an? )?electronic reprint|publication record in|self archived version|version presented (?:here|in wrap)"
+    r"|there may be differences between this version and the published version|advised to consult the publisher s version"
     r"|follow this and additional works at|your article is protected by copyright|postprint date|wiederabdruck|zeitschriftenartikel|repository url")
 DECLARED_PUBLISHED = re.compile(
     r"(?:document )?version (?:is )?(?:the )?(?:publisher s pdf|publisher pdf|final published version|published version|version of record)"
@@ -201,6 +203,18 @@ def nature_footer(journals, volume, start, body_pages):
     return sum(bool(footer.search(t)) for t in texts) >= min(2, len(texts)) and start in "".join(texts[:2])
 
 
+def cites_the_article(meta, page, following):
+    """Whether `page` is a cover sheet of an unknown kind: short, with a citation of the article
+    (title, journal and volume in a row), while the title opens the page after it."""
+    title = squeeze(re.sub(r"<[^>]+>", "", (meta.get("title") or [""])[0]))
+    volume = squeeze(str(meta.get("volume") or ""))
+    text = squeeze(page)
+    if len(title) < 15 or not volume or len(text) > SHORT_PAGE or title not in squeeze(following)[:len(title) + 250]:
+        return False
+    return any(re.search(re.escape(title + squeeze(j)) + r"(?:vol(?:ume)?)?" + re.escape(volume) + r"(?!\d\d\d\d)", text)
+               for j in (meta.get("container-title") or []) + (meta.get("short-container-title") or []))
+
+
 def is_preprint_host(host):
     host = (host or "").lower()
     return any(host == h or host.endswith("." + h) for h in PREPRINT_HOSTS)
@@ -232,6 +246,8 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
     everything = " ".join(pages)
     covers = 0
     while covers < len(pages) - 1 and COVER.search(pages[covers]) and "jstor" not in pages[covers]:
+        covers += 1
+    if covers < len(pages) - 1 and cites_the_article(meta, pages_text[covers], pages_text[covers + 1]):
         covers += 1
     cover = covers > 0
     body_pages = pages[covers:]

@@ -234,3 +234,20 @@ def test_other_journals_get_no_extra_pages():
     meta = {**NATURE_META, "container-title": ["Journal of Testing"]}
     pages = [p.replace("Nature |", "Journal of Testing |") for p in (NATURE_P1, FILLER + FOOTER + "298", FILLER)]
     assert pv.judge(pages, 21, meta, "10.1234/x", None, "Springer")["version"] == "unknown"
+
+
+def test_unknown_cover_sheet_that_cites_the_article():
+    meta = {**META, "page": "101-102"}
+    sheet = ("Doe, J. (2020) Memory for faces under divided attention. Journal of Testing, 12(1), pp. 101-102.\n"
+             "http://archive.example.ac.uk/1/\nDeposited on: 31 May 2020\n")
+    manuscript = "Memory for faces under divided attention\nJ. Doe\nSchool of Testing\n" + FILLER
+    assert judge(sheet, 4, meta, second=manuscript, creator="Microsoft Word 2016")["version"] == "unknown"
+    typeset = pv.judge([sheet, TYPESET, FILLER], 17, META, DOI)
+    assert typeset["version"] == "published" and "cover sheet" in typeset["evidence"]
+
+
+def test_a_publishers_title_page_is_not_such_a_cover():
+    title_page = ("Journal of Testing\nMemory for faces under divided attention\nOnline First Publication\nCITATION\nDoe, J. (2020). "
+                  "Memory for faces under divided attention. Journal of Testing. Advance online publication.\n"
+                  "https://doi.org/10.1234/abc.2020.1\n")
+    assert version(title_page, second=TYPESET, pages=17) == "published"

@@ -120,8 +120,10 @@ One stderr line reports the result: `PDF_VERSION={"required":…,"met":…,"vers
 "evidence":[…],"rejected":[…]}`. `pdf_version.py --doi DOI file.pdf` judges any file. The rules
 can be wrong in either direction (in a blind test on 280 difficult cache files, 260 were
 called published: none was a preprint or manuscript, one was a different document, one an online-first copy
-with provisional pages; of 110 new Nature-family files called published, one was a two-page Word manuscript
-behind a repository cover, one a corrigendum, and five final layouts with the online date still "xx xx xxxx"), so look at the first page where an error would matter. When the user has read a file and decides its version, record that with
+with provisional pages; in two later tests on new files, 104
+of 111 repository copies and 103 of 110 Nature-family files called published were agreed to be: the others were
+a submitted manuscript, a Word manuscript (the rules now catch it), an article awaiting peer review, a corrigendum, and typeset copies with a placeholder
+for the volume, DOI or online date), so look at the first page where an error would matter. When the user has read a file and decides its version, record that with
 `label_version.py`; it then stands above the rules for that file.
 
 ### Verify PDF identity
