@@ -300,8 +300,10 @@ https://go.openathens.net/redirector/<institution-domain>?url=<publisher-article
 Give it the publisher's address: with a `doi.org` one, some publishers open without any sign-in.
 
 If OpenAthens refuses the resource or does not cover the publisher, the run logs it and moves on;
-signing in would not help. If it logs that another extension's popup covers the page, ask the user
-to dismiss the popup or switch that extension off for the site.
+signing in would not help. The script removes frames that other extensions put on the page, because
+Chrome blocks `browse` from a tab that holds one (Unpaywall adds one on pages with a DOI). If it
+still logs that another extension's popup covers the page, ask the user to switch that extension
+off for the site.
 
 Self-clearing bot checks get a short grace poll. When a person is needed, the script posts a
 macOS notification and shows an in-page **Continue** card on the background tab. If it logs
@@ -450,6 +452,9 @@ Keys are read from the environment, then from `~/.claude/api_keys.env`.
 - `INSTITUTION_OPENATHENS_LOGIN` — which option to choose where an institution's OpenAthens page
   offers several, as `domain=Option text`, with `;` between institutions, e.g.
   `example.ac.uk=Login for Library Members`. Without it, the user is asked to choose.
+- `INSTITUTION_LOGIN_EMAIL` — the email address a sign-in page asks for before single sign-on, as
+  `sign-in host=address`, with `;` between hosts. It is entered on that host only. Without it, the
+  user is asked.
 - `INSTITUTION_OPENURL` — the library catalogue's OpenURL resolver, with `{doi}` in it, for
   Step 1c's last pass.
 - `WILEY_TDM_TOKEN`, `SPRINGER_OA_API_KEY` — enable the publisher APIs. `SPRINGER_META_API_KEY`

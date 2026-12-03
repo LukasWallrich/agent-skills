@@ -203,6 +203,17 @@ def _extract_sentinel_json(stdout, marker):
     return None
 
 
+#: Removes the frames other extensions put on the page (Unpaywall's tab, on any page with a
+#: DOI), now and as they come. Chrome locks browse out of a tab that holds one. It runs in
+#: browse's isolated world, and once per document.
+FRAME_GUARD = (
+    "if(!globalThis.__frameGuard){globalThis.__frameGuard=true;(function(){"
+    "var drop=function(n){if(n.tagName==='IFRAME'&&String(n.src).startsWith('chrome-extension:'))n.remove()};"
+    "document.querySelectorAll('iframe').forEach(drop);"
+    "new MutationObserver(function(ms){ms.forEach(function(m){m.addedNodes.forEach(drop)})})"
+    ".observe(document,{childList:true,subtree:true})})()}\n")
+
+
 class BrowseTab:
     """A dedicated background tab driven via a local OpenCode `browse` CLI relay.
 
@@ -291,7 +302,7 @@ class BrowseTab:
             raise ChromeError("browse tab is closed")
         payload = json.dumps({
             "tab": self.id,
-            "expression": code,
+            "expression": FRAME_GUARD + code,
             "timeout": int(timeout * 1000),
         })
         for attempt in range(2):
@@ -319,7 +330,8 @@ class BrowseTab:
         self.covered_since = None
         if self.id is None:
             raise ChromeError("browse tab is closed")
-        payload = json.dumps({"tab": self.id, "url": url})
+        # Not waiting for the load lets FRAME_GUARD in before other extensions act on the page.
+        payload = json.dumps({"tab": self.id, "url": url, "waitUntil": "commit"})
         try:
             rc, out, err = _run_browse(["navigate", "--json", payload], timeout=timeout)
         except ChromeError as e:
@@ -335,6 +347,18 @@ class BrowseTab:
             if "timeout" in low or "timed out" in low or "net::err_" in low:
                 return
             raise ChromeError(msg)
+        try:
+            result = json.loads(out)
+        except ValueError:
+            result = {}
+        # "pending": a slow redirect, with the tab still on the page it came from.
+        left = result.get("url") if result.get("pending") else None
+        deadline = time.time() + 20
+        while time.time() < deadline and not self.covered():
+            state, _, here = self.js_soft("document.readyState+'|'+location.href").partition("|")
+            if state == "complete" and here != left:
+                return
+            time.sleep(0.2)
 
     def covered(self):
         """Whether an extension's popup has covered the page for long enough to give up on it."""
@@ -458,6 +482,13 @@ return {{ __browse_pdf__: true }};
         return not self._exec_sentinel(
             f"await page.getByText({json.dumps(text)}, {{exact: true}}).first().click({{timeout: 5000}}); "
             "return {__browse_pdf__: true}", timeout=15).get("error")
+
+    def submit_email(self, email):
+        """Enter `email` in the page's email field and press Continue. False if that failed."""
+        return not self._exec_sentinel(
+            f"await page.locator('input[type=email]').first().fill({json.dumps(email)}, {{timeout: 5000}}); "
+            "await page.getByRole('button', {name: 'Continue', exact: true}).first().click({timeout: 5000}); "
+            "return {__browse_pdf__: true}", timeout=20).get("error")
 
     def handoff(self, message, timeout=300):
         """Show an in-page handoff card on this tab and wait until the user clicks Continue."""
@@ -657,15 +688,24 @@ CONTINUE_PAGES = {"id.elsevier.com": "Continue without linking"}
 PASSWORD_JS = ("(Array.from(document.querySelectorAll('input[type=password]')).some(function(e){"
                "var r=e.getBoundingClientRect();return r.width>20&&r.height>5})?'yes':'')")
 
+EMAIL_JS = PASSWORD_JS.replace("type=password", "type=email")
+
+
+def key_file_pairs(name):
+    """{key: value} from the key file's `key=value` setting `name`, with `;` between pairs."""
+    import download_paper as dp
+    pairs = [p.partition("=") for p in dp.load_key_file().get(name, "").split(";")]
+    return {key.strip().lower(): value.strip() for key, _, value in pairs if value.strip()}
+
 
 def login_choices():
-    """{institution: option to choose on its OpenAthens page}, from INSTITUTION_OPENATHENS_LOGIN.
+    """{institution: option to choose on its OpenAthens page}."""
+    return key_file_pairs("INSTITUTION_OPENATHENS_LOGIN")
 
-    The setting is `domain=Option text`, with `;` between institutions.
-    """
-    import download_paper as dp
-    pairs = [p.partition("=") for p in dp.load_key_file().get("INSTITUTION_OPENATHENS_LOGIN", "").split(";")]
-    return {domain.strip().lower(): option.strip() for domain, _, option in pairs if option.strip()}
+
+def login_emails():
+    """{host of a sign-in page: email address to enter there, and nowhere else}."""
+    return key_file_pairs("INSTITUTION_LOGIN_EMAIL")
 
 
 def sso_click(url, choices):
@@ -680,9 +720,10 @@ def sso_click(url, choices):
 def sign_on(tab, log, timeout=20):
     """Let single sign-on finish, clicking through the pages that need no credentials.
 
-    Stops at once at a password field or a refusal, which are for the user to see.
+    An email address is entered only on the host it is configured for. Stops at once at
+    a password field or a refusal, which are for the user to see.
     """
-    choices, clicked = login_choices(), set()
+    choices, emails, clicked = login_choices(), login_emails(), set()
     deadline = time.time() + timeout
     quiet = 0
     while time.time() < deadline and not tab.covered():
@@ -699,6 +740,12 @@ def sign_on(tab, log, timeout=20):
             quiet = 0
             if tab.js_soft(PASSWORD_JS) == "yes":
                 return
+            host = urlparse(url).netloc.lower()
+            email = emails.get(host) if url.startswith("https://") else None
+            if email and host not in clicked and tab.js_soft(EMAIL_JS) == "yes" and tab.submit_email(email):
+                log("  signing in: entered the email address")
+                clicked.add(host)
+                deadline = time.time() + timeout
         time.sleep(1.5)
 
 

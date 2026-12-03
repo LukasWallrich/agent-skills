@@ -429,8 +429,8 @@ AUTH = "https://login.openathens.net/auth/other.ac.uk/o/1?x=1"
 
 class SsoTab:
     """Pages reached one after another, each left by clicking; `password` pages hold a field."""
-    def __init__(self, *pages, password=()):
-        self.pages, self.password, self.clicks = list(pages), password, []
+    def __init__(self, *pages, password=(), email=()):
+        self.pages, self.password, self.email, self.clicks = list(pages), password, email, []
 
     def js_soft(self, code):
         here = self.pages[0]
@@ -438,6 +438,8 @@ class SsoTab:
             return here
         if code == inf.PASSWORD_JS:
             return "yes" if here in self.password else ""
+        if code == inf.EMAIL_JS:
+            return "yes" if here in self.email else ""
         return f"{here}\n\n" if code == inf.CHALLENGE_JS else ""
 
     def covered(self):
@@ -448,10 +450,13 @@ class SsoTab:
         self.pages = self.pages[1:] or self.pages
         return True
 
+    submit_email = click_text
+
 
 @pytest.fixture
 def choices(monkeypatch):
     monkeypatch.setenv("INSTITUTION_OPENATHENS_LOGIN", "home.ac.uk=Staff; other.ac.uk = Login for Library Members")
+    monkeypatch.setenv("INSTITUTION_LOGIN_EMAIL", "login.home.example=me@home.example")
     monkeypatch.setattr(inf.time, "sleep", lambda s: None)
 
 
@@ -466,6 +471,54 @@ def test_a_password_page_is_left_to_the_user(choices):
     tab = SsoTab(AUTH, page, password=(page,))
     inf.sign_on(tab, lambda m: None)
     assert tab.clicks == ["Login for Library Members"] and inf.needs_user(tab) == "sign-in"
+
+
+def test_the_email_is_entered_once_on_its_own_sign_in_page(choices):
+    page, idp = "https://login.home.example/saml/start", "https://idp.example/login"
+    tab = SsoTab(AUTH, page, idp, password=(idp,), email=(page, idp))
+    inf.sign_on(tab, lambda m: None)
+    assert tab.clicks == ["Login for Library Members", "me@home.example"]
+    tab = SsoTab(AUTH, page, page, password=(), email=(page,))     # asked again: for the user
+    ticks = iter(range(0, 1000, 5))
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(inf.time, "time", lambda: next(ticks))
+        inf.sign_on(tab, lambda m: None)
+    assert tab.clicks.count("me@home.example") == 1
+
+
+@pytest.mark.parametrize("page", ["https://other.example/login.html", "http://login.home.example/a",
+                                  "https://login.home.example.evil.example/a"])
+def test_the_email_goes_to_no_other_page(choices, page):
+    tab = SsoTab(page, email=(page,))
+    ticks = iter(range(0, 1000, 5))
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(inf.time, "time", lambda: next(ticks))
+        inf.sign_on(tab, lambda m: None)
+    assert not tab.clicks
+
+
+def test_a_failed_email_entry_is_left_to_the_user():
+    tab = inf.BrowseTab(tab_id=777, group="g")
+    tab._exec_sentinel = lambda script, timeout=60: {"error": "no such button"}
+    assert not tab.submit_email("me@home.example")
+
+
+def test_every_page_script_first_removes_extension_frames(monkeypatch):
+    sent = []
+    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (
+        sent.append((args[0], json.loads(args[2]))), (0, "{}" if args[0] == "navigate" else '"complete|https://pub.example/a"', ""))[1])
+    inf.BrowseTab(tab_id=777, group="g").nav("https://pub.example/a")
+    assert sent[0][0] == "navigate" and sent[0][1]["waitUntil"] == "commit"
+    assert sent[1][0] == "eval" and sent[1][1]["expression"].startswith(inf.FRAME_GUARD)
+
+
+def test_navigation_waits_for_a_slow_redirect(monkeypatch):
+    pages = iter(["complete|about:blank", "loading|https://pub.example/a", "complete|https://pub.example/a"])
+    monkeypatch.setattr(inf.time, "sleep", lambda s: None)
+    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (
+        0, json.dumps({"url": "about:blank", "pending": "https://doi.org/x"} if args[0] == "navigate" else next(pages)), ""))
+    inf.BrowseTab(tab_id=777, group="g").nav("https://doi.org/x")
+    assert next(pages, None) is None
 
 
 def test_an_unknown_sign_in_choice_is_left_to_the_user(choices):
@@ -495,5 +548,6 @@ def test_a_page_covered_by_another_extension_is_given_up_quickly(monkeypatch):
         (0, "", "") if args[0] == "navigate" else (1, "", "Another extension's popup is covering the page")))
     tab = inf.BrowseTab(tab_id=777, group="g")
     assert not tab.wait_for_pdf(60) and clock[0] < 110 and tab.covered()
+    monkeypatch.setattr(inf, "_run_browse", lambda args, **kw: (0, "{}" if args[0] == "navigate" else '"complete|https://pub.example/a"', ""))
     tab.nav("https://pub.example/a.pdf")          # a new page starts uncovered
     assert not tab.covered()
