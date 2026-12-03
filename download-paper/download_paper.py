@@ -10,11 +10,17 @@
 # ///
 """Download an academic PDF by DOI, and check that it is that DOI's paper.
 
+Every PDF is also judged by version (see `version_store.py`). A copy not shown to be the
+published version is kept under a flagged name, `<md5>--preprint.pdf` for example, and the
+search goes on; if nothing better turns up it is returned with a warning. With
+`--require-version published` only the version of record is returned.
+
 Before downloading, it looks in the local cache, the user's Zotero libraries (local
 API) and the shared R2 cache. Every PDF it verifies goes to the local and R2 caches.
 Only --add-to-zotero adds to the library.
 
 The download steps:
+  V. Addresses Unpaywall and Crossref give for the published version.
   A. `fetchpdf.fetch_pdf` — the open-access chain (OpenAlex, Unpaywall, PMC,
      Crossref links, preprint servers, repository landing pages, publisher
      routes). Every PDF it writes is checked against the requested record.
@@ -36,7 +42,9 @@ The download steps:
      `--no-browser` skips it.
 
 On success: prints the absolute path to the PDF on stdout, exits 0.
-On failure: exits 1 (exit 2 with --open, after opening a candidate URL).
+On failure: exits 1 (exit 2 with --open, after opening a candidate URL; exit 4 if the paper
+was found only in versions below --require-version).
+One `PDF_VERSION={json}` line on stderr reports the version, the evidence and what was rejected.
 stdout only ever carries a verified PDF's path. Springer's XML is reported on
 stderr as a `FULLTEXT_XML=<path>` line; with --accept-xml it also ends the walk
 and the run exits 3.
@@ -55,13 +63,14 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import institutional_fetch as chrome
+import version_store as vs
 from r2_cache import R2Cache
 from zotero_local import NEEDS_PDF_TAG, TAG as ZOTERO_TAG, ZoteroError, ZoteroLocal
 
@@ -91,6 +100,10 @@ SPRINGER_OA_URL = "https://api.springernature.com/openaccess/jats"
 SPRINGER_OA_SPACING = 1.0   # basic plan: 100 requests a minute, 500 a day
 #: Below this much body text, a JATS record is a stub rather than the paper.
 JATS_MIN_BODY_CHARS = 1000
+VERSION_FIELDS = ("type", "title", "container-title", "short-container-title", "volume", "issue",
+                  "page", "article-number", "ISSN", "link")
+#: Publisher API hosts in Crossref's links. They need a key and have their own steps.
+KEYED_HOSTS = ("api.elsevier.com", "api.wiley.com", "api.springer.com")
 #: An API that refused the key or the quota refuses every later call too, so these
 #: stay off for the rest of the process. A new process asks again.
 _wiley_off = False
@@ -193,7 +206,13 @@ def crossref_metadata(doi):
         "search_title": f"{title}: {subtitle}" if title and subtitle else title,
         "authors": [a["family"] for a in msg.get("author", []) if a.get("family")],
         "pages": msg.get("page") or "",
+        "record": {k: msg.get(k) for k in VERSION_FIELDS if msg.get(k)},
     }
+
+
+def version_record(doi):
+    """The registered record that `pdf_version` judges a copy against."""
+    return crossref_metadata(doi).get("record") or {}
 
 
 def doi_org_metadata(doi):
@@ -208,7 +227,12 @@ def doi_org_metadata(doi):
         return {}
     as_list = lambda v: v if isinstance(v, list) else ([v] if v else [])
     return {"title": as_list(csl.get("title")), "subtitle": as_list(csl.get("subtitle")),
-            "author": csl.get("author") or [], "page": csl.get("page") or ""}
+            "author": csl.get("author") or [], "page": csl.get("page") or "",
+            "type": {"article-journal": "journal-article"}.get(csl.get("type"), csl.get("type")),
+            "volume": csl.get("volume"), "article-number": csl.get("article-number"),
+            "container-title": as_list(csl.get("container-title")),
+            "short-container-title": as_list(csl.get("container-title-short")),
+            "ISSN": as_list(csl.get("ISSN"))}
 
 
 #: A DOI-only acceptance also needs this much of the title on the front two
@@ -477,8 +501,9 @@ def scholar_pdf_links(query, api_keys):
     return list(dict.fromkeys(links))
 
 
-def walk_pdf_links(links, tmp_path, doi, title, pages, label="Scholar"):
-    """Walk PDF links, keeping the first that is the requested paper.
+def walk_pdf_links(links, tmp_path, doi, title, pages, label="Scholar", gate=None, route=""):
+    """Walk PDF links, keeping the first that is the requested paper (and, with `gate`, in a
+    good enough version; a lesser one is filed by the gate and the walk goes on).
 
     Returns (accepted_url, blocked_urls, wrong_urls). `blocked` are links that
     did not yield PDF bytes (403, bot-check HTML, a landing page) — candidates
@@ -495,6 +520,8 @@ def walk_pdf_links(links, tmp_path, doi, title, pages, label="Scholar"):
             f.write(body)
         verdict = verify_identity(tmp_path, doi, title, pages)
         if verdict.ok:
+            if gate and not gate.consider(tmp_path, route or label, urlparse(url).hostname):
+                continue
             log(f"    accepted: {verdict.reason}")
             return url, blocked, wrong
         log(f"    rejected ({verdict.state}): {verdict.reason}")
@@ -568,7 +595,7 @@ def web_pdf_links(results, paper_title):
     return list(dict.fromkeys(links))[:WEB_MAX_PDFS]
 
 
-def web_download(doi, title, tmp_path, pages, cache_dir):
+def web_download(doi, title, tmp_path, pages, cache_dir, gate=None):
     """Search for "<DOI> pdf", then '"<title>" pdf', and walk the matched PDF links.
 
     Returns (accepted_url, blocked_urls). Every PDF must pass the identity
@@ -584,7 +611,7 @@ def web_download(doi, title, tmp_path, pages, cache_dir):
             continue
         tried.update(links)
         accepted, more_blocked, _ = walk_pdf_links(links, tmp_path, doi, title, pages,
-                                                   label="Web search")
+                                                   label="Web search", gate=gate, route="web-search")
         blocked += more_blocked
         if accepted:
             return accepted, blocked
@@ -617,8 +644,8 @@ def browser_candidates(tab, doi, blocked_links):
             yield url, "landing page"
 
 
-def accept_bytes(data, tmp_path, doi, title, pages, label):
-    """Write `data` to tmp_path and keep it only if it is this DOI's paper."""
+def accept_bytes(data, tmp_path, doi, title, pages, label, gate=None, route="", host=None):
+    """Write `data` to tmp_path and keep it only if it is this DOI's paper (and passes `gate`)."""
     if not data:
         log(f"    {label}: no PDF bytes")
         return False
@@ -626,6 +653,8 @@ def accept_bytes(data, tmp_path, doi, title, pages, label):
         f.write(data)
     verdict = verify_identity(tmp_path, doi, title, pages)
     if verdict.ok:
+        if gate and not gate.consider(tmp_path, route or label, host):
+            return False
         log(f"    {label}: fetched and verified")
         return True
     log(f"    {label}: rejected ({verdict.state}) {verdict.reason}")
@@ -633,7 +662,7 @@ def accept_bytes(data, tmp_path, doi, title, pages, label):
     return False
 
 
-def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile, wait=0):
+def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile, wait=0, gate=None):
     """Walk the browser candidates in a background Chrome tab. Returns the URL kept.
 
     With `wait`, the walk then goes through the library's sign-in and EBSCO, and asks
@@ -644,16 +673,17 @@ def browser_download(doi, blocked_links, tmp_path, title, pages, ebsco_profile, 
             for url, source in browser_candidates(tab, doi, blocked_links):
                 log(f"  Chrome candidate ({source}): {url}")
                 if accept_bytes(chrome.nav_then_fetch(tab, url), tmp_path,
-                                doi, title, pages, "browser fetch"):
+                                doi, title, pages, "browser fetch", gate, "chrome", urlparse(url).hostname):
                     return url
             if wait > 0:
                 return chrome.fetch_with_user(
-                    doi, tab, lambda data: accept_bytes(data, tmp_path, doi, title, pages, "browser fetch"),
+                    doi, tab, lambda data: accept_bytes(data, tmp_path, doi, title, pages,
+                                                        "browser fetch", gate, "chrome"),
                     wait, load_key_file(), log)
             if ebsco_profile:
                 log("  Chrome candidate (EBSCOhost): searching by DOI")
                 if accept_bytes(chrome.fetch_ebsco(tab, doi, ebsco_profile, all_db=True),
-                                tmp_path, doi, title, pages, "EBSCOhost"):
+                                tmp_path, doi, title, pages, "EBSCOhost", gate, "chrome", "ebsco.com"):
                     return "EBSCOhost"
             else:
                 log("  INSTITUTION_EBSCO_PROFILE is not set, skipping the EBSCO candidate")
@@ -691,43 +721,93 @@ def zotero():
     return _shared["zotero"]
 
 
-def share_pdf(path, doi, route, overwrite=False):
+def share_pdf(path, doi, route, overwrite=False, name=None):
     """Upload a verified PDF to the shared cache. A failure only leaves it local."""
     r2 = r2_cache()
-    if r2 and r2.store(path, os.path.basename(doi_to_cache_path(doi, "")), overwrite=overwrite,
-                       doi=clean_doi(doi).lower(), route=route, fetched=time.strftime("%Y-%m-%d")):
+    stored = bool(r2) and r2.store(path, name or os.path.basename(doi_to_cache_path(doi, "")),
+                                   overwrite=overwrite, doi=clean_doi(doi).lower(), route=route,
+                                   fetched=time.strftime("%Y-%m-%d"))
+    if stored:
         log(f"Stored in the shared cache ({route})")
+    return stored
 
 
-def find_existing(doi, title, pages, tmp_path):
+def make_gate(doi, cache_dir=None, level="any", force=False):
+    """The version gate for one DOI. Pass the same one to everything that fetches it."""
+    doi = clean_doi(doi)
+    store = vs.VersionStore(doi, doi_to_cache_path(doi, cache_dir or DEFAULT_CACHE_DIR),
+                            lambda: version_record(doi), r2_cache(),
+                            lambda path, name, route, overwrite: share_pdf(path, doi, route, overwrite, name),
+                            force)
+    return vs.Gate(store, level)
+
+
+def find_existing(doi, title, pages, tmp_path, gate=None):
     """Fill tmp_path from a copy we already hold. Returns its source, or None.
 
     A library PDF or bucket object still has to pass the identity check: neither
-    is known to carry this DOI's paper until it has.
+    is known to carry this DOI's paper until it has. With `gate`, the copy is filed in the
+    local cache instead, and only a good enough version is returned.
     """
     zot = zotero()
     if zot:
         try:
             for library, path in zot.library_pdfs(doi):
                 with open(path, "rb") as f:
-                    if accept_bytes(f.read(), tmp_path, doi, title, pages, f"Zotero {library}"):
+                    if accept_bytes(f.read(), tmp_path, doi, title, pages, f"Zotero {library}", gate, "zotero"):
                         return "zotero"
         except (OSError, requests.RequestException, ValueError) as error:
             log(f"Zotero library lookup failed: {error}")
     r2 = r2_cache()
     if r2:
         names = {os.path.basename(p(doi, "")) for p in (doi_to_cache_path, legacy_cache_path)}
-        for name in sorted(names):
-            source = r2.fetch(name, tmp_path)
-            if source is None:
-                continue
-            verdict = verify_identity(tmp_path, doi, title, pages)
-            if verdict.ok:
-                log(f"Found in the shared cache (first fetched via {source.get('route', 'unknown')})")
+        if gate:
+            stem = os.path.basename(doi_to_cache_path(doi, ""))[:-len(".pdf")]
+            names |= {n for n in r2.names(stem + "--") or [] if n.endswith(".pdf")}
+        for name in sorted(names, key=lambda n: ("--" in n, n)):
+            if fetch_shared(doi, name, title, pages, tmp_path, gate):
                 return "r2"
-            log(f"Shared cache: rejected ({verdict.state}) {verdict.reason}")
-            os.unlink(tmp_path)
     return None
+
+
+def fetch_shared(doi, name, title, pages, tmp_path, gate=None):
+    """Fill tmp_path with one shared object, if it is this paper (and passes `gate`)."""
+    source = r2_cache().fetch(name, tmp_path)
+    if source is None:
+        return False
+    verdict = verify_identity(tmp_path, doi, title, pages)
+    if not verdict.ok:
+        log(f"Shared cache: rejected ({verdict.state}) {verdict.reason}")
+        os.unlink(tmp_path)
+        return False
+    log(f"Found in the shared cache (first fetched via {source.get('route', 'unknown')})")
+    return not gate or gate.consider(tmp_path, "r2", shared=name)
+
+
+def published_links(record, doi, email):
+    """PDF addresses that Unpaywall or Crossref gives for the published version, publisher first."""
+    links = []
+    body = fetch_url(f"https://api.unpaywall.org/v2/{quote(clean_doi(doi), safe='/')}?email={quote(email)}",
+                     timeout=20, accept="application/json")
+    try:
+        places = (json.loads(body) if body else {}).get("oa_locations") or []
+    except (ValueError, AttributeError):
+        places = []
+    places = [p for p in places if p.get("version") == "publishedVersion" and p.get("url_for_pdf")]
+    places.sort(key=lambda p: p.get("host_type") != "publisher")
+    links += [p["url_for_pdf"] for p in places]
+    links += [link["URL"] for link in record.get("link") or []
+              if link.get("content-version") == "vor" and "pdf" in (link.get("content-type") or "") and link.get("URL")]
+    return [u for u in dict.fromkeys(links) if urlparse(u).hostname not in KEYED_HOSTS]
+
+
+def fetchpdf_host(path):
+    """Where fetchpdf says it downloaded `path` from. It may not know."""
+    try:
+        from fetchpdf.fetchpdf import download_url_for
+        return urlparse(download_url_for(path) or "").hostname
+    except Exception:
+        return None
 
 
 def doi_csl(doi):
@@ -755,7 +835,7 @@ def report_library_status(doi):
     log(f"ZOTERO=in-library key={key} pdf={'yes' if has_pdf else 'no'}" if key else "ZOTERO=not-in-library")
 
 
-def add_to_zotero(doi, pdf_path):
+def add_to_zotero(doi, pdf_path, gate=None):
     """Add the paper to the personal library. A failure leaves the download's result alone."""
     zot = zotero()
     if not zot:
@@ -763,7 +843,11 @@ def add_to_zotero(doi, pdf_path):
             f"{shlex.quote(os.path.abspath(__file__))} --doi {shlex.quote(clean_doi(doi))} --add-to-zotero")
         return
     try:
-        action, key = zot.add_paper(doi, pdf_path, doi_csl)
+        if gate:
+            lesser = gate.result[1]["version"] if pdf_path and gate.result and not gate.accepted else ""
+            action, key = zot.add_paper(doi, pdf_path, doi_csl, gate.strict, lesser.replace("_", " "))
+        else:
+            action, key = zot.add_paper(doi, pdf_path, doi_csl)
     except (ZoteroError, requests.RequestException, OSError, ValueError) as error:
         log(f"ZOTERO=not-added ({error})")
         return
@@ -771,7 +855,7 @@ def add_to_zotero(doi, pdf_path):
     return key
 
 
-def zotero_find_pdf(key, doi, title=None, cache_dir=DEFAULT_CACHE_DIR):
+def zotero_find_pdf(key, doi, title=None, cache_dir=DEFAULT_CACHE_DIR, gate=None):
     """Ask Zotero to find a PDF for this item. Returns the cached path of a verified one, or None.
 
     A file from Zotero is unverified until it passes the identity check. One that fails is
@@ -814,9 +898,16 @@ def zotero_find_pdf(key, doi, title=None, cache_dir=DEFAULT_CACHE_DIR):
                                   meta.get("pages"), "Zotero Find Available PDF")
             if not (ok and validate_pdf(tmp_path)):
                 rejected = "it did not pass the identity check"
-        if not rejected:
+        if not rejected and gate:
+            gate.consider(tmp_path, "zotero-find-pdf")
+            if gate.result:
+                cache_path = gate.result[0]
+            else:
+                rejected = "it is not a version that --require-version accepts"
+        elif not rejected:
             os.replace(tmp_path, cache_path)
             share_pdf(cache_path, doi, "zotero-find-pdf")
+        if not rejected:
             zot.remove_tag(key, NEEDS_PDF_TAG)
             log(f"ZOTERO_FIND_PDF=found key={key} attachment={attachment} via={via}")
             return cache_path
@@ -836,7 +927,7 @@ def zotero_find_pdf(key, doi, title=None, cache_dir=DEFAULT_CACHE_DIR):
 
 def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
                    force=False, use_playwright=False, use_browser=True,
-                   ebsco_profile="", accept_xml=False, wait=0):
+                   ebsco_profile="", accept_xml=False, wait=0, require_version="any", gate=None):
     """Returns (path, candidates). path is None on failure.
 
     `wait` is how many seconds the Chrome step may wait for the user at a sign-in or
@@ -844,49 +935,67 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
     `candidates` is an ordered list of (url, note) for manual download. With
     `accept_xml`, path can be a `.jats.xml` file: the walk stops at Springer's XML
     instead of carrying on to look for a PDF.
+    `require_version` is one of `version_store.CHOICES`; pass a `gate` from `make_gate`
+    instead to read its report afterwards. With "any", a copy not shown to be published is
+    returned only when the search found nothing better, and its file name carries a flag.
     """
     doi = clean_doi(doi)
+    gate = gate or make_gate(doi, cache_dir, require_version, force)
+    store = gate.store
     cache_path = doi_to_cache_path(doi, cache_dir)
     legacy_path = legacy_cache_path(doi, cache_dir)
     if legacy_path != cache_path and not os.path.exists(cache_path) and os.path.exists(legacy_path):
         os.replace(legacy_path, cache_path)
-    if not force and validate_pdf(cache_path):
-        log("Found in cache")
-        return cache_path, []
+
+    meta = None
+    if not force:
+        held = store.local(validate_pdf)
+        if held and gate.strict:
+            meta = crossref_metadata(doi)
+        for path, verdict in held:
+            if gate.strict and not verify_identity(path, doi, meta.get("title") or title, meta.get("pages")).ok:
+                log("The copy in the cache failed the identity check")
+                continue
+            if gate.offer(path, verdict, "cache"):
+                log("Found in cache")
+                return path, []
     xml_path = doi_to_xml_path(doi, cache_dir)
-    if accept_xml and not force and os.path.exists(xml_path):
+    if accept_xml and not force and not gate.best and os.path.exists(xml_path):
         log("Found the XML in cache")
         log(f"FULLTEXT_XML={xml_path}")
         return xml_path, []
 
     os.makedirs(cache_dir, exist_ok=True)
     r2 = r2_cache()
-    meta = crossref_metadata(doi)
+    meta = crossref_metadata(doi) if meta is None else meta
+    if meta.get("record"):
+        store._record_value = meta["record"]
     query_title = title or meta.get("search_title")
+    title = meta.get("title") or title
+    pages = meta.get("pages")
     candidates = []
 
-    # A downloaded PDF is moved onto the cache path only once it is a valid
+    # A downloaded PDF is moved into the cache only once it is a valid
     # PDF, so an interrupted or refused download never stands in for the paper.
     handle, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix="part-", suffix=".pdf")
     os.close(handle)
     os.unlink(tmp_path)
 
-    def keep(route):
-        os.replace(tmp_path, cache_path)
-        share_pdf(cache_path, doi, route, overwrite=force)
-
     blocked = []
     try:
+        if gate.best and not gate.strict:
+            # A lesser copy is held here. Another device may have the published one by now.
+            for name, label in store.remote_labels().items():
+                if label.get("version") == "published" and fetch_shared(doi, name, title, pages, tmp_path, gate):
+                    break
+            return gate.result[0], []
         if not force:
-            found = find_existing(doi, meta.get("title") or title, meta.get("pages"), tmp_path)
-            if found:
-                os.replace(tmp_path, cache_path)
-                if found == "zotero":
-                    share_pdf(cache_path, doi, "zotero")
-                return cache_path, candidates
+            find_existing(doi, title, pages, tmp_path, gate)
+            if gate.accepted or (gate.from_shared and gate.result):
+                return gate.result[0], candidates
             if accept_xml and r2 and r2.fetch(os.path.basename(xml_path), tmp_path) is not None:
                 with open(tmp_path, "rb") as f:
-                    article = jats_article(f.read(), doi, meta.get("title") or title)
+                    article = jats_article(f.read(), doi, title)
                 if article is not None:
                     os.replace(tmp_path, xml_path)
                     log("Found verified XML in the shared cache")
@@ -894,27 +1003,36 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
                     return xml_path, []
                 os.unlink(tmp_path)
 
-        log(f"Fetching {doi} via fetchpdf...")
-        if fetchpdf_download(doi, tmp_path, email, use_playwright,
-                             meta.get("title") or title, meta.get("pages")):
-            keep("fetchpdf")
-            log("Downloaded via fetchpdf")
-            return cache_path, candidates
-
         keys = load_key_file()
         prefix = doi.split("/", 1)[0]
+        links = published_links(meta.get("record") or {}, doi, email or DEFAULT_EMAIL)
+        if links:
+            log("Trying the addresses given for the published version...")
+            accepted, blocked, wrong = walk_pdf_links(links, tmp_path, doi, title, pages,
+                                                      label="Published version", gate=gate, route="published-link")
+            if accepted:
+                log(f"Downloaded the published version: {accepted}")
+                return gate.result[0], candidates
+            candidates += [(u, "published version, no PDF by plain HTTP") for u in blocked]
+
         if keys.get("WILEY_TDM_TOKEN") and prefix in WILEY_PREFIXES and not _wiley_off:
             log("Trying Wiley's text-and-data-mining API...")
             if accept_bytes(wiley_tdm_pdf(doi, keys["WILEY_TDM_TOKEN"], cache_dir), tmp_path,
-                            doi, meta.get("title") or title, meta.get("pages"), "Wiley TDM"):
-                keep("wiley-tdm")
+                            doi, title, pages, "Wiley TDM", gate, "wiley-tdm", "api.wiley.com"):
                 log("Downloaded via Wiley's TDM API")
-                return cache_path, candidates
+                return gate.result[0], candidates
+
+        if not gate.only_lookups_left():
+            log(f"Fetching {doi} via fetchpdf...")
+            if fetchpdf_download(doi, tmp_path, email, use_playwright, title, pages) and \
+                    gate.consider(tmp_path, "fetchpdf", fetchpdf_host(tmp_path)):
+                log("Downloaded via fetchpdf")
+                return gate.result[0], candidates
+
         if (keys.get("SPRINGER_OA_API_KEY") and prefix in SPRINGER_NATURE_PREFIXES
-                and not _springer_off):
+                and not _springer_off and not gate.result):
             log("Trying the Springer Nature Open Access API...")
-            found = springer_oa_xml(doi, meta.get("title") or title,
-                                    keys["SPRINGER_OA_API_KEY"], cache_dir, force)
+            found = springer_oa_xml(doi, title, keys["SPRINGER_OA_API_KEY"], cache_dir, force)
             if found:
                 log(f"FULLTEXT_XML={found}")
                 if r2:
@@ -923,14 +1041,15 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
                 if accept_xml:
                     return found, candidates
 
-        if meta.get("title") or title:
+        if gate.only_lookups_left():
+            return gate.result[0], candidates
+
+        if title:
             log("Searching the web for a PDF...")
-            accepted, web_blocked = web_download(
-                doi, meta.get("title") or title, tmp_path, meta.get("pages"), cache_dir)
+            accepted, web_blocked = web_download(doi, title, tmp_path, pages, cache_dir, gate)
             if accepted:
-                keep("web-search")
                 log(f"Downloaded via web search: {accepted}")
-                return cache_path, candidates
+                return gate.result[0], candidates
             candidates += [(u, "web-search link, no PDF by plain HTTP") for u in web_blocked]
         else:
             log("No title available, skipping the web-search step")
@@ -940,13 +1059,13 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
         if api_keys and query:
             log(f"Searching Google Scholar for: {query[:80]}")
             links = scholar_pdf_links(query, api_keys)
-            accepted, blocked, wrong = walk_pdf_links(
-                links, tmp_path, doi, meta.get("title") or title, meta.get("pages"))
+            accepted, scholar_blocked, wrong = walk_pdf_links(links, tmp_path, doi, title, pages,
+                                                              gate=gate, route="google-scholar")
             if accepted:
-                keep("google-scholar")
                 log(f"Downloaded via Google Scholar: {accepted}")
-                return cache_path, candidates
-            candidates += [(u, "Scholar link, no PDF by plain HTTP") for u in blocked]
+                return gate.result[0], candidates
+            blocked += [u for u in scholar_blocked if u not in blocked]
+            candidates += [(u, "Scholar link, no PDF by plain HTTP") for u in scholar_blocked]
             candidates += [(u, "Scholar link, a different paper") for u in wrong]
         elif not api_keys:
             log("No SerpAPI key in the environment or the key file, skipping the Google Scholar step")
@@ -955,20 +1074,23 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
 
         if use_browser:
             log("Trying the signed-in Chrome...")
-            kept = browser_download(doi, blocked, tmp_path, meta.get("title") or title,
-                                    meta.get("pages"), ebsco_profile, wait)
+            kept = browser_download(doi, blocked, tmp_path, title, pages, ebsco_profile, wait, gate)
             if kept:
-                keep("chrome")
                 log(f"Downloaded via Chrome: {kept}")
-                return cache_path, []
+                return gate.result[0], []
         else:
             log("--no-browser, skipping the Chrome step")
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
 
+    if force and gate.result:
+        # A fresh lesser copy never stands in for a published one already held.
+        for path, verdict in store.local(validate_pdf):
+            if gate.satisfied_by(verdict) and gate.offer(path, verdict, "cache"):
+                break
     candidates.append((f"https://doi.org/{doi}", "publisher page"))
-    return None, candidates
+    return (gate.result[0] if gate.result else None), candidates
 
 
 def main():
@@ -998,9 +1120,14 @@ def main():
                         help="With --add-to-zotero, when no PDF was found, ask Zotero's Find "
                              "Available PDF, using the resolvers set up in Zotero. Needs the "
                              "plugin in zotero-plugin/; without it, only logs a line")
+    parser.add_argument("--require-version", choices=vs.CHOICES, default="any", help=vs.VERSION_HELP)
+    parser.add_argument("--version-report", metavar="FILE",
+                        help="Append the PDF_VERSION report to FILE, one JSON line per run")
     parser.add_argument("--open", action="store_true",
                         help="On failure, open the publisher page in the browser")
     args = parser.parse_args()
+    if args.accept_xml and args.require_version != "any":
+        parser.error("--accept-xml cannot be combined with --require-version: the XML is not judged")
 
     email = (args.email or os.environ.get("RESEARCHER_EMAIL")
              or os.environ.get("EMAIL") or DEFAULT_EMAIL)
@@ -1011,6 +1138,7 @@ def main():
             os.environ.setdefault(fetchpdf_name, keys[file_name])
 
     report_library_status(args.doi)
+    gate = make_gate(args.doi, args.cache_dir, args.require_version, args.force)
     path, candidates = download_paper(
         doi=args.doi,
         title=args.title,
@@ -1022,25 +1150,28 @@ def main():
         ebsco_profile=keys.get("INSTITUTION_EBSCO_PROFILE", ""),
         accept_xml=args.accept_xml,
         wait=args.wait,
+        gate=gate,
     )
 
     if args.add_to_zotero:
         has_pdf = bool(path and path.endswith(".pdf"))
-        key = add_to_zotero(args.doi, path if has_pdf else None)
+        key = add_to_zotero(args.doi, path if has_pdf else None, gate)
         if args.zotero_find_pdf and not has_pdf:
-            found = zotero_find_pdf(key, args.doi, args.title, args.cache_dir)
+            found = zotero_find_pdf(key, args.doi, args.title, args.cache_dir, gate)
             if found:
                 path, candidates = found, []
     elif args.zotero_find_pdf:
         log("ZOTERO_FIND_PDF=skipped (it needs --add-to-zotero)")
 
+    gate.print_report(args.version_report)
     if path and path.endswith(".xml"):
         sys.exit(3)
     if path:
         print(os.path.abspath(path), file=STDOUT)
         sys.exit(0)
 
-    log("No verified PDF for this DOI.")
+    log("The paper was found, but not in the version required." if gate.wrong_version_only
+        else "No verified PDF for this DOI.")
     for url, note in candidates:
         log(f"  - {url}  [{note}]")
 
@@ -1052,7 +1183,7 @@ def main():
         log(f"Save the PDF to: {os.path.abspath(doi_to_cache_path(args.doi, args.cache_dir))}")
         sys.exit(2)
 
-    sys.exit(1)
+    sys.exit(4 if gate.wrong_version_only else 1)
 
 
 if __name__ == "__main__":

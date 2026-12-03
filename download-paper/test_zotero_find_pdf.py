@@ -248,14 +248,14 @@ def test_flag_alone_says_what_it_needs(monkeypatch, capsys):
 
 
 def test_a_found_pdf_goes_to_stdout_and_exits_zero(monkeypatch, capsys):
-    monkeypatch.setattr(dp, "add_to_zotero", lambda doi, path: "ITEM")
+    monkeypatch.setattr(dp, "add_to_zotero", lambda *a: "ITEM")
     monkeypatch.setattr(dp, "zotero_find_pdf", lambda *a: "/tmp/found.pdf")
     code, out, _ = run_main(monkeypatch, capsys, None, "--add-to-zotero", "--zotero-find-pdf")
     assert code == 0 and out.strip() == "/tmp/found.pdf"
 
 
 def test_a_pdf_in_hand_does_not_trigger_zotero(monkeypatch, capsys):
-    monkeypatch.setattr(dp, "add_to_zotero", lambda doi, path: "ITEM")
+    monkeypatch.setattr(dp, "add_to_zotero", lambda *a: "ITEM")
     monkeypatch.setattr(dp, "zotero_find_pdf", lambda *a: pytest.fail("should not run"))
     code, out, _ = run_main(monkeypatch, capsys, "/tmp/p.pdf", "--add-to-zotero", "--zotero-find-pdf")
     assert code == 0 and out.strip() == os.path.abspath("/tmp/p.pdf")

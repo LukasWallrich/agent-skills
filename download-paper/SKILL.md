@@ -1,7 +1,7 @@
 ---
 name: download-paper
 description: Download and verify academic PDFs by DOI, reuse Zotero and private caches, and add individually requested papers to Zotero. Use when a paper's content is needed or a scholarly claim must be checked. Supports open-access and entitled browser routes.
-allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(pdftotext*), Bash(browse*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), mcp__browse__*
+allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(*pdf_version.py*), Bash(*label_version.py*), Bash(pdftotext*), Bash(browse*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), mcp__browse__*
 ---
 
 # Download & Verify Academic Papers
@@ -37,25 +37,26 @@ Sources, in order:
 1. Local cache (a copy of this DOI fetched earlier on this machine)
 2. Your Zotero libraries, personal first and then groups, through the local API
 3. The shared R2 cache (a copy fetched on any device)
-4. The fetchpdf open-access chain: OpenAlex, Unpaywall, PubMed Central, Europe PMC,
+4. Addresses that Unpaywall and Crossref give for the published version, then Wiley's API
+   (see *Publisher APIs*)
+5. The fetchpdf open-access chain: OpenAlex, Unpaywall, PubMed Central, Europe PMC,
    Crossref links, Semantic Scholar, arXiv and other preprint servers, repository
    landing pages, publisher routes
-5. Publisher APIs, each only with its key and only for that publisher's DOIs, otherwise
-   skipped without a word. See *Publisher APIs* below.
-6. Web search — the `ddgs` package (DuckDuckGo and other engines) for `<DOI> pdf`, then
+6. Springer Nature's API, only with its key and for its DOIs. See *Publisher APIs* below.
+7. Web search — the `ddgs` package (DuckDuckGo and other engines) for `<DOI> pdf`, then
    `"<title>" pdf`. Finds author homepages, course pages and untagged institutional
    repositories that the open-access indexes miss. Only `.pdf` links whose result title
    matches the paper's title are downloaded (at most 5 per query). It is free, so it runs
    before the SerpAPI quota is spent. `ddgs` scrapes search engines; a rate limit or
    failure only means this step found nothing, and the walk carries on. Searches are spaced
    ≥ 1.5 s apart across runs, and non-empty results are cached for a week.
-7. Google Scholar via SerpAPI
-8. The user's running, signed-in Chrome — one background tab walks the Scholar links plain
-   HTTP could not fetch, then the publisher's own PDF URLs (canonical URL by DOI prefix,
-   `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then the publisher through the home institution, EBSCOhost, and the publisher through
-   each further institution
+8. Google Scholar via SerpAPI
+9. The user's running, signed-in Chrome — one background tab walks the published-version and
+   Scholar links plain HTTP could not fetch, then the publisher's own PDF URLs (canonical URL by DOI prefix,
+   `citation_pdf_url` from the landing page, ScienceDirect `/pdfft`), then the publisher through the home
+   institution, EBSCOhost, and the publisher through each further institution
 
-Every PDF from steps 2–8 is checked against the requested DOI, title and page range. A
+Every PDF from steps 2–9 is checked against the requested DOI, title and page range. A
 different paper, or a publisher preview of only the first page, is discarded and the walk
 moves on to the next candidate. When a plausible PDF fails the automated identity check,
 follow [the verification steps below](#verify-pdf-identity) before treating it as a miss.
@@ -74,6 +75,8 @@ Options:
 - `--force` — re-download, ignoring both caches and the library, and replace the shared copy
 - `--add-to-zotero` — add the paper to the personal library. See *Zotero* below.
 - `--zotero-find-pdf` — with `--add-to-zotero`, also try Zotero's Find Available PDF. See *Zotero* below.
+- `--require-version published` — return only the version of record. See *Version* below.
+- `--version-report FILE` — append the version report as one JSON line
 - `--no-browser` — skip the Chrome step. Zotero write authorization and
   `--zotero-find-pdf` can still open dialogs; omit both Zotero write flags and `--open`
   for an unattended run, and pass `--wait 0` if it keeps the Chrome step.
@@ -85,7 +88,40 @@ Options:
 - `--open` — on failure, open the best candidate URL in the user's browser for manual download
 
 Exit codes: 0 = success (PDF path on stdout), 1 = failure, 2 = opened in browser for manual
-download, 3 = XML full text only, with `--accept-xml`. stdout only ever carries a verified PDF.
+download, 3 = XML full text only, with `--accept-xml`, 4 = the paper was found, but only in versions
+below `--require-version`. stdout only ever carries a verified PDF.
+
+### Version
+
+Each PDF is judged from its first three pages, page count and Crossref record. Every call prefers the
+published version: after a lesser copy the search goes on, and if nothing better turns up that copy is
+returned with a `WARNING` line and a flag in its file name (`<md5>--preprint.pdf`, also `--accepted`,
+`--in-press`, `--manuscript`, `--unknown`). Tell the user when a returned copy is flagged. After a copy of
+*unknown* version the search uses only steps 4 and 6. A flagged copy already in the cache is returned without a new search, unless
+another device has stored the published one; `--force` or a requirement searches again.
+
+Where the version matters (checking errors, quoting page numbers, comparing versions), pass
+`--require-version`:
+
+| Level | Accepts |
+|---|---|
+| `any` | default; everything, best first |
+| `accepted` | also identified accepted manuscripts |
+| `in_press` | also proofs, articles in press and copies with placeholder volume or pages |
+| `published` | the version of record, including online-first articles without a volume |
+| `issue` | the version of record with its volume printed |
+
+Nothing unknown meets a requirement. Copies that do not are kept in the cache under their flag for
+review. `--accept-xml` cannot be combined with a requirement. Exit 4 means only lesser or unknown
+versions were found; exit 1 covers everything else, including missing metadata (retry later) and books, chapters or
+supplement DOIs, which have no version to judge.
+
+One stderr line reports the result: `PDF_VERSION={"required":…,"met":…,"version":…,"stage":…,"route":…,
+"evidence":[…],"rejected":[…]}`. `pdf_version.py --doi DOI file.pdf` judges any file. The rules
+can be wrong in either direction (in a blind test on 280 difficult cache files, 260 were
+called published: none was a preprint or manuscript, one was a different document, one an online-first copy
+with provisional pages), so look at the first page where an error would matter. When the user has read a file and decides its version, record that with
+`label_version.py`; it then stands above the rules for that file.
 
 ### Verify PDF identity
 
@@ -250,6 +286,10 @@ because OpenAthens holds one institution's session at a time:
 
 APA DOIs (`10.1037/`) go to EBSCOhost only: APA's own site fails under automation.
 
+`--require-version` and `--version-report` work as in Step 1, per DOI. Without a requirement the first verified
+copy counts, and a lesser one is saved as `<doi>--accepted.pdf` and so on. With one, lesser copies
+do not count as held. Exit 4 means that every missing paper was found only in lesser versions.
+
 Institutional access uses the OpenAthens redirector, one hop for any publisher and subject to
 the institution's entitlement (see Step 3b):
 
@@ -271,7 +311,7 @@ macOS notification and shows an in-page **Continue** card on the background tab.
 popups) and saves the first PDF that passes the identity check.
 
 Copies already in `--out`, the local cache, Zotero or R2 count as done and need no browser. They
-can be preprints: pass `--force` to fetch anyway when the user wants the published article. A DOI
+can be preprints: pass `--require-version published` when the user wants the published article. A DOI
 with no Crossref title may need `--title`, which works with a single `--doi` only.
 
 **Batches stop at 30 DOIs.** Library licences often prohibit systematic downloading, and a
@@ -427,8 +467,14 @@ the same file name and the route it came from as metadata, so any device can reu
 `institutional_fetch.py` stores verified downloads in both caches. With `--ebsco` it
 goes straight to EBSCO, writes to the local cache by default (or `--out`), and shares the file in R2.
 Use `download_paper.py --force` to bypass cached copies and replace the shared copy.
+One DOI has one entry: `<md5>.pdf` is the published copy or one whose version could not be judged, and
+lesser copies share the prefix with a flag. `<md5>.version.json` holds the verdicts, locally and in R2,
+and counts only while its SHA-256 is the file's. A published copy replaces a lesser one under the plain name,
+which is set aside under its flag; a lesser one never replaces a published one, `--force` included.
+Older entries were labelled in bulk by the rules (`"provisional": true`) and are judged again when read. Scripts
+must use the path the skill returns, not build the plain name themselves.
 Legacy PDF cache names are migrated to the lowercase key on first use when the DOI's original
-case is supplied. Existing local cache entries are trusted; copies restored from Zotero or R2
+case is supplied. Existing local cache entries are trusted to be the paper (unless a version is required); copies restored from Zotero or R2
 are checked again. Shared XML is checked for the DOI, title (when available) and a full-text body.
 
 The R2 step needs `PAPER_CACHE_R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and

@@ -51,6 +51,8 @@ from pathlib import Path
 import tempfile
 from urllib.parse import quote, unquote, urlparse
 
+from version_store import CHOICES, VERSION_HELP
+
 CACHE = Path.home() / ".claude" / "cache" / "pdfs"
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -883,12 +885,22 @@ def source_passes(institutions, ebsco_profile):
     return passes
 
 
-def keep_shared(doi, out, route):
+def keep_shared(doi, out, route, gate=None):
     """Put a verified PDF in the local cache and, unless it came from there, in R2.
 
-    `out` is already saved, so a failed cache copy is only reported.
+    `out` is already saved, so a failed cache copy is only reported. With `gate`, the copy
+    gets the cache name its version has.
     """
     import download_paper as dp
+    if gate:
+        from version_store import copy_to_temp
+        try:
+            os.makedirs(dp.DEFAULT_CACHE_DIR, exist_ok=True)
+            part = copy_to_temp(out, dp.DEFAULT_CACHE_DIR)
+            gate.store.place(part, gate.store.judge(part), route, share=route != "r2")
+        except OSError as error:
+            print(f"  PDF saved, but local cache copy failed: {error}", file=sys.stderr)
+        return
     cached = dp.doi_to_cache_path(doi, dp.DEFAULT_CACHE_DIR)
     try:
         os.makedirs(dp.DEFAULT_CACHE_DIR, exist_ok=True)
@@ -911,32 +923,61 @@ def _copy_whole(source, dest):
         part.unlink(missing_ok=True)
 
 
-def already_held(doi, out, record, force=False):
+def already_held(doi, out, record, force=False, gate=None):
     """Where this paper is held, after filling `out` from the cache, Zotero or R2 if needed, or None.
 
-    `force` looks only at `out`: a held copy can be a preprint of the article wanted.
+    `force` looks only at `out`. `gate` counts only a copy in the version it wants; a lesser
+    one that it accepts goes to the flagged name, which `gate.saved` then holds.
     """
     import download_paper as dp
+    import version_store as vs
+    gate = gate or dp.make_gate(doi)
     title, pages = record["title"], record["pages"]
-    if out.exists():
-        if dp.verify_identity(str(out), doi, title, pages).ok:
-            return "output folder"
-        print(f"  {out} is not this paper (or cannot be checked); trying to replace it", file=sys.stderr)
+    gate.saved = out
+    if out.exists() or any(Path(vs.flagged(out, v)).exists() for v in vs.FLAGS):
+        for path in [out] + [Path(vs.flagged(out, v)) for v in vs.FLAGS]:
+            if not path.exists():
+                continue
+            if not dp.verify_identity(str(path), doi, title, pages).ok:
+                print(f"  {path} is not this paper (or cannot be checked); trying to replace it", file=sys.stderr)
+            elif hold(gate, path, path, "output folder"):
+                return "output folder"
     if force:
         return None
-    cached = dp.doi_to_cache_path(doi, dp.DEFAULT_CACHE_DIR)
-    if dp.validate_pdf(cached) and dp.verify_identity(cached, doi, title, pages).ok:
-        _copy_whole(cached, out)
-        return "local cache"
-    tmp = out.with_name(out.name + ".part")
+    for path, verdict in gate.store.local(dp.validate_pdf):
+        if vs.meets(verdict, gate.level) and dp.verify_identity(path, doi, title, pages).ok \
+                and hold(gate, path, out, "local cache"):
+            return "local cache"
+    os.makedirs(dp.DEFAULT_CACHE_DIR, exist_ok=True)
+    handle, tmp = tempfile.mkstemp(dir=dp.DEFAULT_CACHE_DIR, prefix="part-", suffix=".pdf")
+    os.close(handle)
+    os.unlink(tmp)
     try:
-        found = dp.find_existing(doi, title, pages, str(tmp))
-        if found:
-            tmp.replace(out)
-            keep_shared(doi, out, found)
-        return found
+        found = dp.find_existing(doi, title, pages, tmp, gate)
+        if gate.result:
+            hold(gate, gate.result[0], out, gate.result[2])
+            return found or gate.result[2]
+        return None
     finally:
-        tmp.unlink(missing_ok=True)
+        Path(tmp).unlink(missing_ok=True)
+
+
+def hold(gate, path, out, route):
+    """Accept a copy we have at `path` as the output, under the name its version has."""
+    from version_store import FLAGS, flagged, meets
+    verdict = gate.store.judge(path)
+    if not meets(verdict, gate.level):
+        gate.offer(str(path), verdict, route)
+        return False
+    lesser = verdict["version"] in FLAGS and not gate.store.is_preprint_doi
+    dest = Path(flagged(out, verdict["version"])) if lesser else out
+    if path == out and dest != out:
+        Path(path).replace(dest)
+    elif os.path.realpath(path) != os.path.realpath(dest) and path != dest:
+        _copy_whole(path, dest)
+    gate.offer(str(dest), verdict, route)
+    gate.saved = dest
+    return True
 
 
 def institutions_from(keys):
@@ -987,31 +1028,38 @@ def run_interactive(args):
     log = lambda m: print(m, file=sys.stderr, flush=True)
     out_of = lambda doi: out_dir / (doi.replace("/", args.sep) + ".pdf")
 
-    records, done = {}, set()
+    records, gates, done = {}, {}, set()
     for doi in dois:
         records[doi] = identity_record(doi, args.title)
-        held = already_held(doi, out_of(doi), records[doi], args.force)
+        gates[doi] = dp.make_gate(doi, level=args.require_version, force=args.force)
+        held = already_held(doi, out_of(doi), records[doi], args.force, gates[doi])
         if held:
             log(f"== {doi}\n  already held ({held})")
-            print(out_of(doi), flush=True)
+            print(gates[doi].saved, flush=True)
             done.add(doi)
         elif not records[doi]["title"]:
             log(f"== {doi}\n  no title from Crossref, so a PDF may be refused; pass --title")
 
     def run(step, doi):
         try:
-            ok = step(doi, lambda d: save_verified(d, doi, out_of(doi), records[doi]))
+            ok = step(doi, lambda d: save_verified(d, doi, out_of(doi), records[doi], gates[doi]))
         except ChromeError as e:
             log(f"  Chrome error: {e}")
             return False
         if ok:
             done.add(doi)
-            keep_shared(doi, out_of(doi), "chrome-interactive")
-            print(out_of(doi), flush=True)
+            keep_shared(doi, gates[doi].saved, "chrome-interactive", gates[doi])
+            print(gates[doi].saved, flush=True)
         return ok
 
+    def finish():
+        for doi in dois:
+            gates[doi].print_report(args.version_report)
+        missing = [gates[d] for d in dois if d not in done]
+        raise SystemExit(0 if not missing else 4 if all(g.wrong_version_only for g in missing) else 1)
+
     if len(done) == len(dois):
-        raise SystemExit(0)
+        finish()
     passes = source_passes(institutions, ebsco_profile)
     log("Passes: " + "; ".join(label for label, _ in passes)
         + ("; then you, from the catalogue" if catalogue else "; then you"))
@@ -1036,7 +1084,7 @@ def run_interactive(args):
                     log("  no verified PDF")
     except ChromeError as e:
         raise SystemExit(str(e))
-    raise SystemExit(0 if len(done) == len(dois) else 1)
+    finish()
 
 
 # ---- CLI --------------------------------------------------------------------
@@ -1047,8 +1095,12 @@ def identity_record(doi, title=""):
     return {"title": meta.get("title") or title or None, "pages": meta.get("pages")}
 
 
-def save_verified(data, doi, out, record):
-    """Check a temporary copy before replacing an existing output or cache entry."""
+def save_verified(data, doi, out, record, gate=None):
+    """Check a temporary copy before replacing an existing output or cache entry.
+
+    With `gate`, a version it does not accept goes to the cache under its flagged name only.
+    `gate.saved` is where the PDF went.
+    """
     import download_paper as dp
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=out.parent, prefix="part-", suffix=".pdf", delete=False) as f:
@@ -1059,10 +1111,30 @@ def save_verified(data, doi, out, record):
         if not verdict.ok:
             print(f"{verdict.state}: {verdict.reason}", file=sys.stderr)
             return False
+        if gate:
+            if not _version_ok(gate, part, out):
+                return False
+            part.replace(gate.saved)
+            return True
         part.replace(out)
         return True
     finally:
         part.unlink(missing_ok=True)
+
+
+def _version_ok(gate, part, out):
+    """Judge a fetched PDF. One that is not accepted is kept in the cache for review."""
+    import download_paper as dp
+    from version_store import FLAGS, copy_to_temp, flagged, meets
+    verdict = gate.store.judge(part)
+    if not meets(verdict, gate.level):
+        os.makedirs(dp.DEFAULT_CACHE_DIR, exist_ok=True)
+        gate.consider(copy_to_temp(part, dp.DEFAULT_CACHE_DIR), "chrome")
+        return False
+    lesser = verdict["version"] in FLAGS and not gate.store.is_preprint_doi
+    gate.saved = Path(flagged(out, verdict["version"])) if lesser else out
+    gate.offer(str(gate.saved), verdict, "chrome")
+    return True
 
 
 def main():
@@ -1081,6 +1153,9 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="interactive: fetch even if the cache, Zotero or R2 holds a copy")
     ap.add_argument("--out", default="")
+    ap.add_argument("--require-version", choices=CHOICES, default="any", help=VERSION_HELP)
+    ap.add_argument("--version-report", metavar="FILE", default="",
+                    help="Append each paper's PDF_VERSION report to FILE, one JSON line per DOI")
     args = ap.parse_args()
     if args.all_db and not args.ebsco:
         raise SystemExit("--all-db goes with --ebsco; otherwise all databases are searched anyway.")
@@ -1106,9 +1181,22 @@ def main():
 
     CACHE.mkdir(parents=True, exist_ok=True)
     out = Path(args.out) if args.out else Path(dp.doi_to_cache_path(args.doi, str(CACHE)))
-    if not save_verified(data, args.doi, out, identity_record(args.doi, args.title)):
-        raise SystemExit(1)
-    dp.share_pdf(str(out), args.doi, "chrome-ebsco")
+    gate = dp.make_gate(args.doi, str(CACHE), args.require_version)
+    record = identity_record(args.doi, args.title)
+    if args.out:
+        saved = save_verified(data, args.doi, out, record, gate)
+        if saved:
+            keep_shared(args.doi, gate.saved, "chrome-ebsco", gate)
+            out = gate.saved
+    else:
+        tmp = str(out) + ".part"
+        dp.accept_bytes(data, tmp, args.doi, record["title"], record["pages"], "EBSCOhost",
+                        gate, "chrome-ebsco", "ebsco.com")
+        saved = bool(gate.result)
+        out = gate.result[0] if saved else out
+    gate.print_report(args.version_report)
+    if not saved:
+        raise SystemExit(4 if gate.wrong_version_only else 1)
     print(out)            # success: path on stdout (matches download_paper.py)
 
 

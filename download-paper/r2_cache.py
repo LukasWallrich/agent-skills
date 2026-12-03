@@ -6,6 +6,8 @@ the first error is logged and the cache stays off for the rest of the process.
 """
 
 import contextlib
+import io
+import json
 import os
 import sys
 import tempfile
@@ -102,6 +104,56 @@ class R2Cache:
                     body.close()
             if part and os.path.exists(part):
                 os.unlink(part)
+
+    def names(self, prefix):
+        """File names in the bucket that start with `prefix`, or None if they cannot be listed."""
+        if self.off:
+            return None
+        try:
+            found = self.client.list_objects_v2(Bucket=self.bucket, Prefix=self._key(prefix))
+            return [os.path.basename(o["Key"]) for o in found.get("Contents", [])]
+        except Exception as error:
+            log(f"R2 listing failed: {type(error).__name__}")
+            return None
+
+    def fetch_json(self, name):
+        """A small JSON object's content, or None."""
+        if self.off:
+            return None
+        try:
+            body = self.client.get_object(Bucket=self.bucket, Key=self._key(name))["Body"]
+            with contextlib.closing(body):
+                return json.loads(b"".join(body.iter_chunks(1 << 20)))
+        except ValueError:
+            return None
+        except Exception as error:
+            if not self._is_missing(error):
+                self._failed(error)
+            return None
+
+    def store_json(self, name, data):
+        if self.off:
+            return False
+        try:
+            self.client.put_object(Bucket=self.bucket, Key=self._key(name), Body=io.BytesIO(json.dumps(data).encode()),
+                                   ContentType="application/json", Metadata={})
+            return True
+        except Exception as error:
+            self._failed(error)
+            return False
+
+    def copy(self, name, to):
+        """Copy an object inside the bucket, unless `to` exists. Returns True if it is there afterwards."""
+        if self.off:
+            return False
+        try:
+            if not self.exists(to):
+                self.client.copy_object(Bucket=self.bucket, Key=self._key(to),
+                                        CopySource={"Bucket": self.bucket, "Key": self._key(name)})
+            return self.exists(to)
+        except Exception as error:
+            self._failed(error)
+            return False
 
     def store(self, path, name, overwrite=False, **metadata):
         """Upload a file. Returns True if the object is in the bucket afterwards."""

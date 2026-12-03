@@ -130,14 +130,14 @@ def csl_to_item(csl, doi, allowed_fields, allowed_creators):
     return item
 
 
-def pdf_filename(item):
+def pdf_filename(item, version=""):
     creators = item.get("creators") or []
     who = (creators[0].get("lastName") or creators[0].get("name") or "") if creators else ""
     if len(creators) > 1:
         who += " et al."
     parts = [who, (item.get("date") or "")[:4], (item.get("title") or "paper")[:80]]
     name = " - ".join(part for part in parts if part)
-    return re.sub(r'[/\\:*?"<>|\s]+', " ", name).strip() + ".pdf"
+    return re.sub(r'[/\\:*?"<>|\s]+', " ", name).strip() + (f" [{version}]" if version else "") + ".pdf"
 
 
 class ZoteroLocal:
@@ -414,11 +414,13 @@ class ZoteroLocal:
             return {"state": "error", "message": f"Zotero answered {response.status_code}: {response.text[:200]}"}
         return result
 
-    def add_paper(self, doi, pdf_path, csl_lookup):
+    def add_paper(self, doi, pdf_path, csl_lookup, same_doi_only=False, version=""):
         """Put this paper in the personal library, without duplicating it.
 
         `pdf_path` may be None, which adds the record alone. `csl_lookup(doi)` returns
-        CSL-JSON or None. Returns (action, item key), action being one of: already,
+        CSL-JSON or None. With `same_doi_only`, an item with the same title but another DOI
+        (often the preprint) is not used. `version` goes in the file name of a copy that is
+        not the published one. Returns (action, item key), action being one of: already,
         attached, added, in-library-no-pdf.
         """
         doi = normal_doi(doi)
@@ -433,18 +435,22 @@ class ZoteroLocal:
             if not csl:
                 raise ZoteroError("no metadata from doi.org, so the item was not created")
             existing = self.find_by_title(csl_title(csl), csl_year(csl))
+            data = existing["data"] if existing else {}
+            if same_doi_only and (data.get("DOI") or "doi:" in (data.get("extra") or "").lower()
+                                  or data.get("itemType") == "preprint"):
+                existing = None
             if existing and self.pdfs(existing["key"]):
                 return "already", existing["key"]
         if existing:
             if not pdf_path:
                 return "in-library-no-pdf", existing["key"]
-            self.attach(existing["key"], pdf_path, pdf_filename(existing["data"]))
+            self.attach(existing["key"], pdf_path, pdf_filename(existing["data"], version))
             self.remove_tag(existing["key"], NEEDS_PDF_TAG)
             return "attached", existing["key"]
         key, item = self.create_item(csl, doi, bool(pdf_path))
         if pdf_path:
             try:
-                self.attach(key, pdf_path, pdf_filename(item))
+                self.attach(key, pdf_path, pdf_filename(item, version))
             except Exception:
                 self.delete_item(key)
                 raise
