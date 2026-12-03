@@ -25,7 +25,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 # Raise on any rule change: a stored verdict counts only under the number that made it.
-RULES = 1
+RULES = 2
 
 PUBLISHED, IN_PRESS, ACCEPTED, MANUSCRIPT, PREPRINT = (
     "published", "in_press", "accepted_manuscript", "manuscript", "preprint")
@@ -37,6 +37,7 @@ PREPRINT_HOSTS = ("osf.io", "psyarxiv.com", "ssrn.com", "arxiv.org", "biorxiv.or
                   "researchsquare.com", "preprints.org", "edarxiv.org", "nber.org", "repec.org")
 MIN_TEXT = 400          # characters on three pages below which a PDF counts as unreadable
 MAX_COVERS = 3          # pages a copy may add to the printed range (covers, a blank)
+MAX_APPENDED = 40       # pages Nature journals add online (Methods, Extended Data, reporting summary)
 TITLE_MIN = 0.7         # share of title words needed on the first two pages
 
 # Programs an author or a web page uses. Small journals use them too, so such a copy needs the
@@ -131,6 +132,11 @@ ONLINE_FIRST = re.compile(
     r"|available online|latest articles|epub\b|firstview|first view|articles in advance")
 
 
+MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+# A Nature article before it is in an issue, on squeezed text: its footer is often letter-spaced.
+NATURE_PLACEHOLDER = re.compile(r"vol0{3}nature|naturevol0{3}|00month20\d\d")
+
+
 def normalise(text):
     """Lowercase words and numbers only, with line-break hyphens and footnote digits removed."""
     text = unicodedata.normalize("NFKC", text or "").lower().replace("­", "").replace("&amp;", "and")
@@ -175,6 +181,24 @@ def abbreviated_citation(journals, volume, text):
             if all(full.startswith(short) for full, short in zip(words, match.groups())):
                 return True
     return False
+
+
+def nature_footer(journals, volume, start, body_pages):
+    """Whether the pages carry a Nature journal's own footer for the volume ('Nature | Vol 602 |
+    10 February 2022 | 297', older 'VOL 503 | NATURE | 389'). It must be on two of the pages, so
+    that a repository's citation of the article does not pass for it. Takes unnormalised pages;
+    letter-spaced footers are read too."""
+    if not volume or not start:
+        return False
+    v, date = re.escape(volume), rf"(?:\d{{1,2}})?(?:{MONTHS})20\d\d"
+    names = "|".join(re.escape(squeeze(j)) for j in journals if j.startswith("nature"))
+    if not names:
+        return False
+    footer = re.compile(rf"(?:{names})vol(?:ume)?{v}(?:(?:issue|number)\d{{1,2}})?{date}"
+                        rf"|vol(?:ume)?{v}(?:{names})\d|\d(?:{names})vol(?:ume)?{v}{date}"
+                        rf"|vol(?:ume)?{v}number\d{{1,2}}{date}(?:{names})")
+    texts = [squeeze(p) for p in body_pages]
+    return sum(bool(footer.search(t)) for t in texts) >= min(2, len(texts)) and start in "".join(texts[:2])
 
 
 def is_preprint_host(host):
@@ -228,12 +252,17 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
         rf"\bvol(?:ume)? ?{re.escape(volume)}\b|\b{re.escape(volume)} \d{{1,3}} {re.escape(start or '~')}\b", body))
     page_label = bool(start) and len(start) > 1 and bool(
         re.search(rf"\b{re.escape(start)}\b", " ".join(body_pages[:2])))
-    issue = abbreviated_citation(journals, volume, body) or (journal and volume_near) or (volume_word and (journal or page_label))
+    nature = doi.lower().startswith("10.1038/")
+    footer = nature and nature_footer(journals, volume, start, pages_text[covers:])
+    if footer:
+        volume_near = page_label = True
+    issue = footer or abbreviated_citation(journals, volume, body) or (journal and volume_near) or (volume_word and (journal or page_label))
     own_doi = squeeze(doi) in body_squeezed
     issn = any(squeeze(i) in body_squeezed for i in meta.get("ISSN") or [])
     history = bool(HISTORY.search(" ".join(body_pages[:2])))
     fits = None if not expected or not page_count else 0 <= page_count - expected <= MAX_COVERS
-    too_long = bool(expected and page_count and page_count > expected + MAX_COVERS)
+    too_long = bool(expected and page_count and
+                    page_count > expected + (MAX_APPENDED if footer and own_doi else MAX_COVERS))
 
     title = normalise(re.sub(r"<[^>]+>", "", (meta.get("title") or [""])[0]))
     words = [w for w in title.split() if len(w) > 3]
@@ -265,6 +294,8 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
         return _verdict(IN_PRESS, [f"says '{in_press[0][:80]}'"] + positive)
     final = (volume_near or volume_word) and page_label and fits
     placeholder = next((m for p in body_pages if (m := PLACEHOLDER.search(p[:900]))), None)
+    if not placeholder and nature:
+        placeholder = next((m for p in pages_text[covers:] if (m := NATURE_PLACEHOLDER.search(squeeze(p)))), None)
     if placeholder and not final:
         return _verdict(IN_PRESS, [f"placeholder '{placeholder[0][:40]}'"] + positive, "online_first")
     if any(REPOSITORY_LAYOUT.search(p) for p in body_pages):
@@ -287,7 +318,7 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
     if cover and not (fits or (issue and history)):
         return _verdict(UNKNOWN, ["cover sheet and no page-count match"] + positive, stage)
     head = body_pages[0][:300] + " " + " ".join(p[:250] for p in body_pages[1:])
-    running_head = abbreviated_citation(journals, volume, head) or bool(volume) and any(
+    running_head = footer or abbreviated_citation(journals, volume, head) or bool(volume) and any(
         re.search(rf"\b{re.escape(j)}\b.{{0,60}}?\b{re.escape(volume)}\b", head) for j in journals if len(j) > 3)
     if AUTHOR_TOOLS.search(creator) and not (issue and (fits or running_head)):
         return _verdict(UNKNOWN, ["made with office or web software, without the journal's layout"] + positive, stage)

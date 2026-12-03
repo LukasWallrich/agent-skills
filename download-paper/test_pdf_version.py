@@ -189,3 +189,48 @@ def test_online_first_numbered_from_one():
     early = TYPESET.replace("(2020) 12, 101-116", "1-16 \u00a9 The Author(s) 2020")
     verdict = judge(early)
     assert (verdict["version"], verdict["stage"]) == ("published", "online_first")
+
+
+NATURE_DOI = "10.1038/s41586-022-04452-3"
+NATURE_META = {"type": "journal-article", "title": ["Memory for faces under divided attention"],
+               "container-title": ["Nature"], "volume": "602", "page": "297-301", "ISSN": ["0028-0836"]}
+FOOTER = "\nNature | Vol 602 | 10 February 2022 | "
+NATURE_P1 = ("Article\nMemory for faces under divided attention\nhttps://doi.org/10.1038/s41586-022-04452-3\n"
+             "Received: 7 September 2020\nAccepted: 18 January 2022\n" + FILLER + FOOTER + "297")
+
+
+def judge_nature(pages, count, meta=NATURE_META, doi=NATURE_DOI, creator="Springer"):
+    return pv.judge(pages, count, meta, doi, None, creator)
+
+
+def test_nature_file_with_extended_data_pages_is_published():
+    verdict = judge_nature([NATURE_P1, FILLER + "\n298 | Nature | Vol 602 | 10 February 2022", FILLER], 21)
+    assert (verdict["version"], verdict["stage"]) == ("published", "issue")
+    cover = "Citation\nNature, 602, 297. Version: Publisher's Version. Downloaded from: https://hdl.handle.net/1887/1\n"
+    assert judge_nature([cover, NATURE_P1, FILLER + FOOTER + "299"], 22)["version"] == "published"
+    assert judge_nature([NATURE_P1, FILLER + FOOTER + "299", FILLER], 90)["version"] == "unknown"
+
+
+@pytest.mark.parametrize("pages", [
+    # A repository's citation of the article is not the journal's footer, nor is a footer on one page.
+    ["Coles, N. (2022) Memory for faces under divided attention. Nature, 602, pp. 297-301.\n" + NATURE_P1.replace(FOOTER, "\n"),
+     FILLER, FILLER],
+    ["Published in Nature | Vol 602 | 10 February 2022 | 297\n" + NATURE_P1.replace(FOOTER, "\n"), FILLER, FILLER]])
+def test_nature_manuscript_with_the_article_citation_is_not_published(pages):
+    assert judge_nature(pages, 21, creator="Acrobat PDFMaker")["version"] == "unknown"
+
+
+def test_letter_spaced_nature_footers():
+    meta = {**NATURE_META, "volume": "503", "page": "389-391"}
+    page = "LETTER doi:10.1038/nature12774\nMemory for faces under divided attention\n" + FILLER
+    final = [page + "\n2 1 NO V E M B E R 2 0 1 3 | VO L 5 0 3 | N AT U R E | 3 8 9",
+             FILLER + "\n3 9 0 | N AT U R E | VO L 5 0 3 | 2 1 NO V E M B E R 2 0 1 3", FILLER]
+    early = [page + "\n0 0 M O N T H 2 0 1 3 | VO L 0 0 0 | N AT U R E | 1", FILLER, FILLER]
+    assert judge_nature(final, 9, meta, "10.1038/nature12774")["version"] == "published"
+    assert judge_nature(early, 9, meta, "10.1038/nature12774")["version"] == "in_press"
+
+
+def test_other_journals_get_no_extra_pages():
+    meta = {**NATURE_META, "container-title": ["Journal of Testing"]}
+    pages = [p.replace("Nature |", "Journal of Testing |") for p in (NATURE_P1, FILLER + FOOTER + "298", FILLER)]
+    assert pv.judge(pages, 21, meta, "10.1234/x", None, "Springer")["version"] == "unknown"
