@@ -107,8 +107,8 @@ Where the version matters (checking errors, quoting page numbers, comparing vers
 |---|---|
 | `any` | default; everything, best first |
 | `accepted` | also identified accepted manuscripts |
-| `in_press` | also proofs, articles in press and copies with placeholder volume or pages |
-| `published` | the version of record, including online-first articles without a volume |
+| `in_press` | also proofs and articles in press |
+| `published` | the version of record, including typeset online-first articles with no volume or a placeholder for it |
 | `issue` | the version of record with its volume printed |
 
 Nothing unknown meets a requirement. Copies that do not are kept in the cache under their flag for
@@ -122,7 +122,7 @@ can be wrong in either direction (in a blind test on 280 difficult cache files, 
 called published: none was a preprint or manuscript, one was a different document, one an online-first copy
 with provisional pages; in two later tests on new files, 104
 of 111 repository copies and 103 of 110 Nature-family files called published were agreed to be: the others were
-a submitted manuscript, a Word manuscript (the rules now catch it), an article awaiting peer review, a corrigendum, and typeset copies with a placeholder
+a submitted manuscript, a Word manuscript and an article awaiting peer review (the rules now catch all three), a corrigendum, and typeset copies with a placeholder
 for the volume, DOI or online date), so look at the first page where an error would matter. When the user has read a file and decides its version, record that with
 `label_version.py`; it then stands above the rules for that file.
 

@@ -7,7 +7,8 @@
 
 Judges the text of the first three pages and the page count against the Crossref record.
 `published` is the version of record in NISO's sense (RP-8-2008): content fixed by every
-publishing process except compiling the issue. Proofs and articles in press are `in_press`.
+publishing process except compiling the issue. Proofs and articles in press are `in_press`;
+a typeset online-first copy with stand-ins for volume and pages ("Vol. 0(0) 1-12") is `published`.
 Only positive evidence gives `published`; anything else is another label or `unknown`.
 
 Identity is a separate check: this module assumes the PDF is the paper, and only refuses
@@ -25,7 +26,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 # Raise on any rule change: a stored verdict counts only under the number that made it.
-RULES = 3
+RULES = 4
 
 PUBLISHED, IN_PRESS, ACCEPTED, MANUSCRIPT, PREPRINT = (
     "published", "in_press", "accepted_manuscript", "manuscript", "preprint")
@@ -107,6 +108,7 @@ IS_PREPRINT = re.compile(
     r"(?:this|manuscript|paper|article) is a (?:\w+ )?pre ?print|this (?:pre ?print|paper|manuscript) has not (?:yet )?been (?:peer reviewed|certified)"
     r"|\b(?:bio|med)rxiv preprint doi|\bpre ?print submitted to|\bpre ?print of a manuscript|which was not certified by peer review"
     r"|psyarxiv preprint doi|not (?:yet )?been peer reviewed|version posted \w+ \d+ 20\d\d the copyright holder"
+    r"|\b(?:peer review|referee|referee status|status) awaiting (?:peer|referee) review"
     r"|arxiv \d{4} \d{4,5} ?v\d|^(?:psyarxiv|socarxiv|edarxiv)\b|^(?:\w+ ){0,3}(?:nber )?(?:working|discussion) papers? series")
 # Phrases that can also occur in an article's own text: they count only when the layout is not the journal's.
 MAYBE_PREPRINT = re.compile(
@@ -120,8 +122,14 @@ MAYBE_ACCEPTED = re.compile(
     r"|may differ from the (?:original|version)|accepted article\b|this manuscript was accepted")
 IS_IN_PRESS = re.compile(
     r"article in press|in press corrected proof|\bcorrected proofs?\b|\buncorrected (?:page )?proofs?\b"
-    r"|page proof instructions|this is a (?:page )?proof\b|author ?s? proof\b|cite this article in press as|proof copy"
+    r"|page proof instructions|this is a (?:page )?proof\b(?! of)|author ?s? proof\b|cite this article in press as|proof copy"
+    r"|\btapraid\d|\bapa nlm\b"
     r"|xxx xxxx xxx|\bx{3,4} (?:19|20)\d\d x{3}|unedited version of this (?:article|manuscript)")
+# Author queries: a leftover one does not make a final article a proof, but a copy without volume and pages is one.
+PROOF_MARK = re.compile(r"\baq ?(?:\d|au)\b|\bauthor quer(?:y|ies)\b")
+# Line numbers a submission system or a proof prints down the margin.
+MARGIN_NUMBERS = re.compile(r"\b" + " ".join(map(str, range(10, 31))) + r"\b")
+PAGE_OF = re.compile(r"\bpage \d+ of \d+\b")
 MANUSCRIPT_LAYOUT = re.compile(
     r"^(?:\w+ ){0,14}?running (?:head|title)\b|\bauthor note\b.{0,600}\bcorrespondence\b|\b(?:abstract|total|main text) word count\b"
     r"|\bword count (?:main|abstract|total|\d{3})|\bnumber of (?:pages|words|figures|tables)\b \d|^title page\b")
@@ -277,8 +285,12 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
     issn = any(squeeze(i) in body_squeezed for i in meta.get("ISSN") or [])
     history = bool(HISTORY.search(" ".join(body_pages[:2])))
     fits = None if not expected or not page_count else 0 <= page_count - expected <= MAX_COVERS
-    too_long = bool(expected and page_count and
-                    page_count > expected + (MAX_APPENDED if footer and own_doi else MAX_COVERS))
+    final = (volume_near or volume_word) and page_label and fits
+    nature_early = nature and any(NATURE_PLACEHOLDER.search(squeeze(p)) for p in pages_text[covers:])
+    placeholder = next((m[0] for p in body_pages if (m := PLACEHOLDER.search(p[:900]))), None)
+    placeholder = None if final else placeholder or ("Nature without a volume" if nature_early else None)
+    too_long = bool(expected and page_count and page_count > expected + (
+        MAX_APPENDED if own_doi and (footer or nature_early) else MAX_COVERS))
 
     title = normalise(re.sub(r"<[^>]+>", "", (meta.get("title") or [""])[0]))
     words = [w for w in title.split() if len(w) > 3]
@@ -304,16 +316,14 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
     preprint = IS_PREPRINT.search(front) or (None if journal_layout else MAYBE_PREPRINT.search(front))
     if preprint:
         return _verdict(PREPRINT, [f"says '{preprint[0][:80]}'"] + positive)
+    if sum(bool(MARGIN_NUMBERS.search(p) and PAGE_OF.search(p)) for p in pages) >= 2:
+        return _verdict(MANUSCRIPT, ["submission system's line and page numbers"] + positive)
     in_press = IS_IN_PRESS.search(front)
     # Older ScienceDirect files keep an "Article in press" header above the final volume and pages.
     if in_press and not (in_press[0] == "article in press" and volume_near and page_label and fits):
         return _verdict(IN_PRESS, [f"says '{in_press[0][:80]}'"] + positive)
-    final = (volume_near or volume_word) and page_label and fits
-    placeholder = next((m for p in body_pages if (m := PLACEHOLDER.search(p[:900]))), None)
-    if not placeholder and nature:
-        placeholder = next((m for p in pages_text[covers:] if (m := NATURE_PLACEHOLDER.search(squeeze(p)))), None)
-    if placeholder and not final:
-        return _verdict(IN_PRESS, [f"placeholder '{placeholder[0][:40]}'"] + positive, "online_first")
+    if "uncorrectedproof" in squeezed:  # a diagonal watermark comes out in fragments
+        return _verdict(IN_PRESS, ["watermark 'uncorrected proof'"] + positive)
     if any(REPOSITORY_LAYOUT.search(p) for p in body_pages):
         return _verdict(UNKNOWN, ["re-typeset by a repository"] + positive)
     layout = any(MANUSCRIPT_LAYOUT.search(p) for p in pages[:2])
@@ -325,10 +335,21 @@ def judge(pages_text, page_count, meta, doi, host=None, creator=""):
         return _verdict(UNKNOWN, [f"only {found:.0%} of the title on the front pages"] + positive)
     if too_long:
         return _verdict(UNKNOWN, [f"{page_count} pages against {expected} printed"] + positive)
+    if placeholder:
+        # Typeset and not a proof: the journal's layout with its own DOI and an ISSN, history line or the final length.
+        # Publishers' author templates print the same stand-ins, so a file made with LaTeX or Word does not count.
+        note = [f"placeholder '{placeholder[:40]}'"] + positive
+        if AUTHOR_TOOLS.search(creator) or TEX_TOOLS.search(creator):
+            return _verdict(UNKNOWN, note + ["made with author software"])
+        if own_doi and (issn or history or fits or nature_early):
+            proof = PROOF_MARK.search(everything) or MARGIN_NUMBERS.search(everything)
+            if proof or (cover and not fits):
+                return _verdict(IN_PRESS, note + ([f"proof mark '{proof[0][:20]}'"] if proof else ["cover sheet"]), "online_first")
+            return _verdict(PUBLISHED, note + (["cover sheet"] if cover else []), "online_first")
     # SAGE numbers an online-first article from 1 ("1-12 (c) The Author(s)") until it is in an issue.
     from_one = bool(expected) and start != "1" and bool(
         re.search(r"\b1 \d{1,3} (?:[ac] )?the author s\b", body_pages[0][:2000]))
-    stage = ("issue" if issue else
+    stage = ("online_first" if placeholder else "issue" if issue else
              "online_first" if from_one or ONLINE_FIRST.search(front) else "not_stated")
     strong = [s for s in positive if s in ("journal with volume", "page count fits", "history line")]
     if cover and not (fits or (issue and history)):

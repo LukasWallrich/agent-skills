@@ -169,9 +169,10 @@ def test_two_cover_sheets_before_a_repository_layout():
 
 @pytest.mark.parametrize("header", ["Journal of Testing 2020, 9999, 1-16", "JOURNAL OF TESTING / Month XXXX", "Journal of Testing Vol. 0, No. 0 (May 2020) 1-16",
                                     "Journal of Testing 2020, Vol. 0(0) 1-16"])
-def test_placeholder_volume_is_in_press(header):
-    assert version(header + "\n" + TYPESET.replace("(2020) 12, 101-116", "")) == "in_press"
-    assert version(header + "\n" + TYPESET) == "published"
+def test_typeset_copy_with_placeholder_volume_is_online_first(header):
+    verdict = judge(header + "\n" + TYPESET.replace("(2020) 12, 101-116", ""))
+    assert (verdict["version"], verdict["stage"]) == ("published", "online_first")
+    assert judge(header + "\n" + TYPESET)["stage"] == "issue"
 
 
 def test_early_release_manuscript():
@@ -227,7 +228,8 @@ def test_letter_spaced_nature_footers():
              FILLER + "\n3 9 0 | N AT U R E | VO L 5 0 3 | 2 1 NO V E M B E R 2 0 1 3", FILLER]
     early = [page + "\n0 0 M O N T H 2 0 1 3 | VO L 0 0 0 | N AT U R E | 1", FILLER, FILLER]
     assert judge_nature(final, 9, meta, "10.1038/nature12774")["version"] == "published"
-    assert judge_nature(early, 9, meta, "10.1038/nature12774")["version"] == "in_press"
+    verdict = judge_nature(early, 9, meta, "10.1038/nature12774")
+    assert (verdict["version"], verdict["stage"]) == ("published", "online_first")
 
 
 def test_other_journals_get_no_extra_pages():
@@ -251,3 +253,47 @@ def test_a_publishers_title_page_is_not_such_a_cover():
                   "Memory for faces under divided attention. Journal of Testing. Advance online publication.\n"
                   "https://doi.org/10.1234/abc.2020.1\n")
     assert version(title_page, second=TYPESET, pages=17) == "published"
+
+
+EARLY = "Journal of Testing 2020, Vol. 0(0) 1-16\n" + TYPESET.replace("(2020) 12, 101-116", "")
+
+
+def test_typeset_placeholder_copy_without_printed_pages_is_published():
+    meta = {k: v for k, v in META.items() if k not in ("volume", "page")}
+    assert version(EARLY, meta=meta) == "published"
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({"creator": "Microsoft Word"}, "unknown"),                                 # an author's template
+    ({"creator": "LaTeX with hyperref"}, "unknown"),
+    ({"second": FILLER + "AQ: 1 AQ: au"}, "in_press"),                          # author queries
+    ({"second": " ".join(map(str, range(1, 61))) + FILLER}, "in_press"),        # line numbers of a proof
+])
+def test_placeholder_copy_must_be_typeset_and_not_a_proof(kwargs, expected):
+    assert version(EARLY, **kwargs) == expected
+
+
+def test_author_template_without_the_doi_is_not_published():
+    text = "Journal of Testing XX(X):1-16 © The Author(s) 2020\n" + TYPESET.replace("(2020) 12, 101-116", "").replace(DOI, "ToBeAssigned")
+    assert version(text, creator="LaTeX with hyperref") == "unknown"
+
+
+def test_uncorrected_proof_watermark_in_fragments():
+    assert version(TYPESET, second="Un co rre cte dP ro of " + FILLER) == "in_press"
+
+
+@pytest.mark.parametrize("note", ["[version 1; peer review: awaiting peer review]", "[version 1; referee status: awaiting peer review]"])
+def test_article_awaiting_peer_review(note):
+    assert version(note + "\n" + TYPESET) == "preprint"
+    assert version("[version 2; peer review: 2 approved]\n" + TYPESET) == "published"
+
+
+def test_submission_system_pdf():
+    numbers = " ".join(map(str, range(1, 61)))
+    first, second = (f"Page {n} of 36 {numbers}\n" for n in (1, 2))
+    assert version(first + TYPESET, second=second + FILLER) == "manuscript"
+    assert version("Page 1 of 16\n" + TYPESET, second="Page 2 of 16\n" + FILLER) == "published"
+
+
+def test_proof_of_concept_is_not_a_proof():
+    assert version(TYPESET + "This is a proof-of-concept study.") == "published"
