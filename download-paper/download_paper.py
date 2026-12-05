@@ -69,6 +69,7 @@ from urllib.request import Request, urlopen
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import identity_rules
 import institutional_fetch as chrome
 import version_store as vs
 from r2_cache import R2Cache
@@ -188,6 +189,9 @@ def crossref_metadata(doi):
     negotiation supplies the same fields as CSL JSON. It is served separately
     from the API, and also covers DataCite and other registration agencies.
     """
+    key = clean_doi(doi).lower()
+    if key in _records:
+        return _records[key]
     url = f"https://api.crossref.org/works/{quote(clean_doi(doi), safe='/')}"
     body = fetch_url(url, timeout=15, accept="application/json")
     try:
@@ -201,13 +205,22 @@ def crossref_metadata(doi):
     # Crossref titles can carry JATS markup ("<i>Drosophila</i>"), which a PDF never prints.
     title, subtitle = ((re.sub(r"<[^>]+>", "", t) if t else t)
                        for t in ((msg.get(k) or [None])[0] for k in ("title", "subtitle")))
-    return {
+    _records[key] = {
         "title": title,
         "search_title": f"{title}: {subtitle}" if title and subtitle else title,
         "authors": [a["family"] for a in msg.get("author", []) if a.get("family")],
+        "years": sorted({parts[0][0] for k in DATE_FIELDS
+                         if (parts := (msg.get(k) or {}).get("date-parts")) and parts[0] and parts[0][0]}),
         "pages": msg.get("page") or "",
         "record": {k: msg.get(k) for k in VERSION_FIELDS if msg.get(k)},
     }
+    return _records[key]
+
+
+#: Crossref records fetched by this process, by lowercase DOI; the identity check reads
+#: the authors and years from here. A failed lookup is not kept, so a later call retries.
+_records = {}
+DATE_FIELDS = ("issued", "published-print", "published-online", "published")
 
 
 def version_record(doi):
@@ -230,6 +243,7 @@ def doi_org_metadata(doi):
             "author": csl.get("author") or [], "page": csl.get("page") or "",
             "type": {"article-journal": "journal-article"}.get(csl.get("type"), csl.get("type")),
             "volume": csl.get("volume"), "article-number": csl.get("article-number"),
+            **{k: csl[k] for k in DATE_FIELDS if isinstance(csl.get(k), dict)},
             "container-title": as_list(csl.get("container-title")),
             "short-container-title": as_list(csl.get("container-title-short")),
             "ISSN": as_list(csl.get("ISSN"))}
@@ -246,14 +260,19 @@ DOI_ONLY_TITLE_MIN = 0.70
 LEGIBLE_FRONT_CHARS = 400
 
 
-def verify_identity(path, doi, title, pages):
-    """fetchpdf's verdict on whether the PDF at `path` is this DOI's paper.
+def verify_identity(path, doi, title, pages, route=None):
+    """fetchpdf's verdict on whether the PDF at `path` is this DOI's paper, with two refusals.
 
     fetchpdf accepts a PDF whose first three pages print the requested DOI,
     which a paper *citing* it, or its supplementary file, does too: for
     10.1037/0022-3514.74.6.1464 it accepted a 2021 article quoting that DOI in
     its abstract. So a DOI-only acceptance is refused when the front pages are
     legible and carry too little of the title.
+
+    Then `identity_rules` refuses supplements, book summaries and papers about the requested
+    one, and, for a `route` that searched by title, a paper without its first author. Authors
+    and years come from the Crossref record that `crossref_metadata` fetched for this DOI in
+    this process; without one, only the supplement and summary checks apply.
     """
     with contextlib.redirect_stdout(sys.stderr):
         from fetchpdf.retrieval._util import matched_fraction, squash
@@ -264,15 +283,21 @@ def verify_identity(path, doi, title, pages):
         verdict = verify_pdf_identity(
             path, doi, title, pages=pages, arxiv_id=arxiv_id_from_doi(doi)
         )
-        if not (verdict.ok and "doi-in-text" in verdict.signals and title):
+        # An unreadable verdict is pypdf's; pdftotext can still read a supplement's first line.
+        if not verdict.ok and verdict.state != "unreadable":
             return verdict
-        front = squash(pdf_text(path, max_pages=2, min_chars=1) or "")
-        fraction = matched_fraction(squash(title), front)
-    if len(front) >= LEGIBLE_FRONT_CHARS and fraction < DOI_ONLY_TITLE_MIN:
-        return IdentityVerdict(
-            WRONG, f"the requested DOI is printed, but only {fraction:.0%} of the title "
-            f'"{title[:70]}" is on the front pages -- likely a paper citing it, '
-            "or a supplement")
+        text = identity_rules.front_text(path) or pdf_text(path, max_pages=3, min_chars=1) or ""
+        if verdict.ok and "doi-in-text" in verdict.signals and title:
+            front = squash(pdf_text(path, max_pages=2, min_chars=1) or "")
+            fraction = matched_fraction(squash(title), front)
+            if len(front) >= LEGIBLE_FRONT_CHARS and fraction < DOI_ONLY_TITLE_MIN:
+                return IdentityVerdict(
+                    WRONG, f"the requested DOI is printed, but only {fraction:.0%} of the title "
+                    f'"{title[:70]}" is on the front pages -- likely a paper citing it, '
+                    "or a supplement")
+    why = identity_rules.problem(text, _records.get(clean_doi(doi).lower()) or {}, route)
+    if why:
+        return IdentityVerdict(WRONG, why)
     return verdict
 
 
@@ -512,13 +537,17 @@ def walk_pdf_links(links, tmp_path, doi, title, pages, label="Scholar", gate=Non
     blocked, wrong = [], []
     for url in links:
         log(f"  {label} candidate: {url}")
+        if identity_rules.summary_host(urlparse(url).hostname):
+            log("    skipped: a book-summary site")
+            wrong.append(url)
+            continue
         body = fetch_url(url)
         if not body or not body.startswith(b"%PDF-") or len(body) < 1000:
             blocked.append(url)
             continue
         with open(tmp_path, "wb") as f:
             f.write(body)
-        verdict = verify_identity(tmp_path, doi, title, pages)
+        verdict = verify_identity(tmp_path, doi, title, pages, route)
         if verdict.ok:
             if gate and not gate.consider(tmp_path, route or label, urlparse(url).hostname):
                 continue
@@ -949,13 +978,24 @@ def download_paper(doi, title=None, cache_dir=DEFAULT_CACHE_DIR, email=None,
 
     meta = None
     if not force:
-        held = store.local(validate_pdf)
-        if held and gate.strict:
-            meta = crossref_metadata(doi)
-        for path, verdict in held:
-            if gate.strict and not verify_identity(path, doi, meta.get("title") or title, meta.get("pages")).ok:
-                log("The copy in the cache failed the identity check")
-                continue
+        for path, verdict in store.local(validate_pdf):
+            # A copy filed under older identity rules is checked again, once. Without a
+            # Crossref title there is nothing to check it against, and it is served as before.
+            unchecked = verdict.get("identity") != identity_rules.RULES
+            if unchecked or gate.strict:
+                meta = meta or crossref_metadata(doi)
+            if gate.strict or (unchecked and meta.get("title")):
+                checked = verify_identity(path, doi, meta.get("title") or title, meta.get("pages"),
+                                          verdict.get("route"))
+                if checked.state == "wrong_article":
+                    log(f"The copy in the cache is not this paper, set aside: {checked.reason}")
+                    store.set_aside(path, checked.reason)
+                    continue
+                if checked.ok:
+                    verdict = store.mark_checked(path, verdict)
+                elif gate.strict:
+                    log("The copy in the cache failed the identity check")
+                    continue
             if gate.offer(path, verdict, "cache"):
                 log("Found in cache")
                 return path, []

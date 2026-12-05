@@ -295,6 +295,25 @@ def test_strict_call_also_checks_identity_of_a_cached_copy(world, monkeypatch):
     assert not world.gate.wrong_version_only
 
 
+def test_a_cached_copy_is_checked_once_under_new_identity_rules(world, monkeypatch):
+    no_search(monkeypatch)
+    world.local("published")
+    checks = []
+    monkeypatch.setattr(dp, "verify_identity", lambda *a: checks.append(a) or Ok)
+    assert world.run() == ("", COPIES["published"])
+    assert world.run() == ("", COPIES["published"]) and len(checks) == 1
+
+
+def test_a_cached_copy_of_another_document_is_set_aside(world, monkeypatch):
+    world.local("published")
+    monkeypatch.setattr(dp, "verify_identity", lambda *a: type("V", (Wrong,), {"state": "wrong_article"}))
+    assert world.run() == (None, None)
+    rejected = Path(world.cache, "rejected")
+    assert not os.path.exists(world.plain)
+    assert (rejected / os.path.basename(world.plain)).read_bytes() == COPIES["published"]
+    assert json.loads((rejected / "rejected.jsonl").read_text())["reason"] == "a different paper"
+
+
 def test_report_has_no_url_query(world, monkeypatch):
     monkeypatch.setattr(dp, "published_links", lambda *a: ["https://x.example/pre?token=SECRET"])
     monkeypatch.setattr(dp, "fetch_url", lambda url, **k: COPIES["preprint"])

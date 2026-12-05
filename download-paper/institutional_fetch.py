@@ -992,7 +992,7 @@ def already_held(doi, out, record, force=False, gate=None):
     if force:
         return None
     for path, verdict in gate.store.local(dp.validate_pdf):
-        if vs.meets(verdict, gate.level) and dp.verify_identity(path, doi, title, pages).ok \
+        if vs.meets(verdict, gate.level) and dp.verify_identity(path, doi, title, pages, verdict.get("route")).ok \
                 and hold(gate, path, out, "local cache"):
             return "local cache"
     os.makedirs(dp.DEFAULT_CACHE_DIR, exist_ok=True)

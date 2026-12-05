@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 
+import identity_rules
 import pdf_version as pv
 
 FLAGS = {pv.IN_PRESS: "--in-press", pv.UNKNOWN: "--unknown", pv.ACCEPTED: "--accepted",
@@ -197,6 +198,28 @@ class VersionStore:
             held.append((path, verdict))
         return sorted(held, key=lambda item: rank(item[1]))
 
+    def mark_checked(self, path, verdict):
+        """Record that `path` passed the current identity rules. Returns its verdict."""
+        verdict = {**verdict, "identity": identity_rules.RULES}
+        if self._labelled(verdict):
+            self._save_labels({os.path.basename(path): self._label(verdict, verdict.get("route"))})
+        return verdict
+
+    def set_aside(self, path, reason):
+        """Move a copy that is not this paper to `rejected/`, where no lookup finds it."""
+        folder = os.path.join(os.path.dirname(self.plain), "rejected")
+        os.makedirs(folder, exist_ok=True)
+        dest = os.path.join(folder, os.path.basename(path))
+        sha = sha256(path)
+        if os.path.exists(dest):
+            dest = flagged(dest, pv.UNKNOWN, sha)
+        os.replace(path, dest)
+        self._save_labels({os.path.basename(path): None})
+        with open(os.path.join(folder, "rejected.jsonl"), "a") as f:
+            f.write(json.dumps({"doi": self.doi.lower(), "file": os.path.basename(dest), "sha256": sha,
+                                "reason": reason, "date": time.strftime("%Y-%m-%d")}) + "\n")
+        return dest
+
     def _flag_path(self, verdict):
         path = flagged(self.plain, verdict["version"])
         if os.path.exists(path) and sha256(path) != verdict["sha256"] and verdict["version"] == pv.UNKNOWN:
@@ -308,6 +331,7 @@ class Gate:
             self._note(verdict, route)
             os.unlink(tmp)
             return False
+        verdict = {**verdict, "identity": identity_rules.RULES}
         if shared:
             self.store.label_shared(shared, verdict)
         path, verdict = self.store.place(tmp, verdict, route, share=not shared)

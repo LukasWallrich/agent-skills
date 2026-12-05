@@ -43,7 +43,7 @@ def scholar(monkeypatch):
 
     monkeypatch.setattr(dp, "fetch_url", fake_fetch)
     monkeypatch.setattr(dp, "verify_identity",
-                        lambda path, doi, title, pages: verdicts[seen[-1]])
+                        lambda path, doi, title, pages, route=None: verdicts[seen[-1]])
     return seen
 
 
@@ -201,7 +201,7 @@ def web(monkeypatch):
     verdicts = {DRAFT_URL: Verdict(False, "wrong_article"),
                 AUTHOR_URL: Verdict(True, "verified")}
     monkeypatch.setattr(dp, "verify_identity",
-                        lambda path, doi, title, pages: verdicts[seen[-1]])
+                        lambda path, doi, title, pages, route=None: verdicts[seen[-1]])
     return seen
 
 

@@ -10,3 +10,4 @@ def no_shared_stores(monkeypatch, tmp_path):
     monkeypatch.setattr(dp, "DEFAULT_CACHE_DIR", str(tmp_path / "local-cache"))
     monkeypatch.setattr(dp, "published_links", lambda *a: [])
     monkeypatch.setattr(dp, "version_record", lambda doi: {})
+    monkeypatch.setattr(dp, "_records", {})

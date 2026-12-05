@@ -46,8 +46,8 @@ Sources, in order:
 7. Web search — the `ddgs` package (DuckDuckGo and other engines) for `<DOI> pdf`, then
    `"<title>" pdf`. Finds author homepages, course pages and untagged institutional
    repositories that the open-access indexes miss. Only `.pdf` links whose result title
-   matches the paper's title are downloaded (at most 5 per query). It is free, so it runs
-   before the SerpAPI quota is spent. `ddgs` scrapes search engines; a rate limit or
+   matches the paper's title are downloaded (at most 5 per query), never from book-summary
+   sites. It is free, so it runs before the SerpAPI quota is spent. `ddgs` scrapes search engines; a rate limit or
    failure only means this step found nothing, and the walk carries on. Searches are spaced
    ≥ 1.5 s apart across runs, and non-empty results are cached for a week.
 8. Google Scholar via SerpAPI
@@ -57,9 +57,11 @@ Sources, in order:
    institution, EBSCOhost, and the publisher through each further institution
 
 Every PDF from steps 2–9 is checked against the requested DOI, title and page range. A
-different paper, or a publisher preview of only the first page, is discarded and the walk
-moves on to the next candidate. When a plausible PDF fails the automated identity check,
-follow [the verification steps below](#verify-pdf-identity) before treating it as a miss.
+different paper, a publisher preview of only the first page, the article's supplement, a book
+summary or a paper about this one (a replication naming its author and year) is discarded and
+the walk moves on to the next candidate. A hit from the web search or Scholar must also print
+the record's first author. `identity_rules.py` has these rules and the cases behind them.
+When a plausible PDF fails the automated identity check, follow [the verification steps below](#verify-pdf-identity) before treating it as a miss.
 
 **What the Chrome step needs** (it logs one line and skips when `browse` is missing):
 
@@ -402,6 +404,17 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
 
 ### Critical gotchas (learned the hard way)
 
+- **A printed DOI and title do not make a PDF the paper.** Each of these was once returned as
+  verified, and the identity check now refuses it:
+  - the article's supplement, which repeats its title, authors and DOI on page 1;
+  - the original study for its replication, or the reverse: a replication's registered title is
+    often the original's, and it prints the original's DOI ("Replication Registered Report of
+    Bastian et al. (2012)");
+  - a book-summary site's PDF of a book or chapter (Bookey and similar), or another document
+    with the same title found by web search.
+
+  When reading a returned PDF, compare its first author and year with the citation.
+
 - **Browser and archive downloads need an identity check.** Confirm the PDF signature,
   check for truncation and follow [Verify PDF identity](#verify-pdf-identity).
   The scripted check already inspects the front pages and guards against false positives
@@ -482,8 +495,11 @@ which is set aside under its flag; a lesser one never replaces a published one, 
 Older entries were labelled in bulk by the rules (`"provisional": true`) and are judged again when read. Scripts
 must use the path the skill returns, not build the plain name themselves.
 Legacy PDF cache names are migrated to the lowercase key on first use when the DOI's original
-case is supplied. Existing local cache entries are trusted to be the paper (unless a version is required); copies restored from Zotero or R2
-are checked again. Shared XML is checked for the DOI, title (when available) and a full-text body.
+case is supplied. A local cache entry is checked again once whenever the identity rules change
+(`identity_rules.RULES`, recorded in its label), and on every call that requires a version; copies
+restored from Zotero or R2 are checked every time. An entry that turns out to be another document
+moves to `rejected/` in the cache folder, with a line in `rejected/rejected.jsonl`; an R2 copy that
+fails is skipped, not deleted. Shared XML is checked for the DOI, title (when available) and a full-text body.
 
 The R2 step needs `PAPER_CACHE_R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and
 `R2_ENDPOINT` (`PAPER_CACHE_R2_PREFIX` overrides `paper-cache`). Without them it is skipped. The
