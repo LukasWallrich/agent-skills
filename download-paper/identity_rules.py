@@ -11,7 +11,10 @@ front pages. These documents pass it, and each one was returned as a verified pa
   DOI and title ("... Replication Registered Report of Bastian et al. (2012)");
 - a commercial book summary that prints the book's title and author (cdn.bookey.app);
 - other documents with the same title, found by searching for it (a press kit for another
-  book, a book chapter for a journal article).
+  book, a book chapter for a journal article), often because Crossref registers only the part
+  before the colon as the title ("Countering Misinformation", 10.1027/1016-9040/a000492, got
+  van der Linden's chapter "Countering misinformation through psychological inoculation",
+  which cites "Roozenbeek et al. 2020").
 
 The checks here read text only: the first three pages, as pdftotext gives them, and the
 Crossref record's authors and years. They only ever refuse. A year that does not match the
@@ -24,7 +27,7 @@ import subprocess
 import unicodedata
 
 #: Raise on any rule change: a cache entry checked under an older number is checked again.
-RULES = 1
+RULES = 2
 
 #: Text of the first page that a supplement opens with. Measured on 494 texts from one batch:
 #: it flagged the 6 supplements and nothing else. "View supplementary material" is a Taylor &
@@ -50,6 +53,13 @@ SUMMARY_HEAD = re.compile(r"\bwritten by bookey\b|\b(?:bookey|blinkist|getabstra
 ABOUT_WORDS = (r"(?:replicat\w*|registered reports?|revisit\w*|re ?analys[ie]s|re ?examin\w*"
                r"|comments?|commentary|reply|response|critique)")
 ABOUT_VERBS = r"(?:replicat(?:e|ing)|revisit(?:ing)?|re ?analy[sz]ing|re ?examining)"
+
+#: Share of the subtitle's words (over three letters) that a legible copy prints on its first
+#: three pages. Crossref often registers "Countering Misinformation" as the title and the rest
+#: as a subtitle, so a same-titled chapter matches the title in full. On the cache's 78 records
+#: with a subtitle, legible right copies printed all of it and the 9 wrong ones at most 0.67;
+#: three of those, below 0.4, no other rule refused.
+SUBTITLE_MIN = 0.5
 
 #: Routes that find a PDF by searching for its title. What they find shares the title, so the
 #: first author must be printed too. Elsewhere a missing name is common in a right copy: of
@@ -88,8 +98,8 @@ def summary_host(host):
 
 def problem(front, record, route=None):
     """Why the PDF whose first three pages read `front` is not the paper `record` describes,
-    or None. `record` has `authors` (family names, in order) and `years` (ints); `route` is
-    how the PDF was found."""
+    or None. `record` has `authors` (family names, in order), `years` (ints) and `subtitle`;
+    `route` is how the PDF was found."""
     head = " ".join((front or "").split())[:HEAD_CHARS]
     found = SUPPLEMENT_HEAD.search(head)
     if found:
@@ -98,7 +108,12 @@ def problem(front, record, route=None):
         return "a book summary, not the work"
 
     words = fold(front)
-    if len(words.replace(" ", "")) < LEGIBLE or not record.get("authors"):
+    if len(words.replace(" ", "")) < LEGIBLE:
+        return None
+    subtitle = [w for w in fold(record.get("subtitle")).split() if len(w) > 3]
+    if subtitle and sum(w in words for w in subtitle) / len(subtitle) < SUBTITLE_MIN:
+        return f'the subtitle "{record["subtitle"][:70]}" is not on the first three pages'
+    if not record.get("authors"):
         return None
     first = record["authors"][0]
     name, years = re.escape(fold(first)), "|".join(str(int(y)) for y in record.get("years") or [] if y)
@@ -107,6 +122,11 @@ def problem(front, record, route=None):
                           rf"{name}\b(?: [a-z]+){{0,6}}? (?:{years})\b", words)
         if about:
             return f'about {first}\'s paper, not the paper: "{about[0][:90]}"'
-    if route in TITLE_SEARCH_ROUTES and squash(first) not in words.replace(" ", ""):
-        return f"the first author, {first}, is not on the first three pages"
+    if route in TITLE_SEARCH_ROUTES and name:
+        # "Roozenbeek et al.", "Roozenbeek, 2020", "Roozenbeek & van der Linden, 2019"
+        cites = fold((front or "").replace("&", " and "))
+        uncited = re.sub(rf"\b{name}(?: et al\b| and [a-z]+(?: [a-z]+){{0,3}}? (?:19|20)\d\d\b| (?:19|20)\d\d\b)",
+                         " ", cites)
+        if squash(first) not in uncited.replace(" ", ""):
+            return f"the first author, {first}, is not on the first three pages, except in citations"
     return None

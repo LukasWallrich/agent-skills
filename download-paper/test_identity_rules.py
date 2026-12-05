@@ -99,6 +99,27 @@ def test_a_title_search_hit_must_print_the_first_author():
     assert ir.problem("Chabris" + BODY, CHABRIS, "web-search") is None
 
 
+VAN_DER_LINDEN = ("CHAPTER ONE Countering misinformation through psychological inoculation Sander van der "
+                  "Linden Department of Psychology, University of Cambridge" + BODY
+                  + " compliance with public health guidance (Roozenbeek et al., 2020, 2021)."
+                  + " Fake news games (Roozenbeek & van der Linden, 2019).")
+ROOZENBEEK = {"authors": ["Roozenbeek", "Culloty", "Suiter"], "years": [2023],
+              "subtitle": "Evidence, Knowledge Gaps, and Implications of Current \t\t\tInterventions"}
+
+
+def test_a_same_title_document_without_the_subtitle_is_another_document():
+    assert "subtitle" in ir.problem(VAN_DER_LINDEN, ROOZENBEEK, "fetchpdf")
+    right = ("Countering Misinformation: Evidence, Knowledge Gaps, and Implications of Current "
+             "Interventions Jon Roozenbeek, Eileen Culloty, & Jane Suiter" + BODY)
+    assert ir.problem(right, ROOZENBEEK, "web-search") is None
+
+
+def test_an_author_named_only_in_citations_is_not_the_author():
+    record = {k: v for k, v in ROOZENBEEK.items() if k != "subtitle"}
+    assert "citations" in ir.problem(VAN_DER_LINDEN, record, "web-search")
+    assert ir.problem("Jon Roozenbeek1, Eileen Culloty2 (2023)" + BODY, record, "web-search") is None
+
+
 def test_accents_and_line_breaks_in_names_do_not_matter():
     record = {"authors": ["Müller-Lyer"], "years": [1889]}
     assert ir.problem("F. C. Muller-\nLyer, Optische Urteilstäuschungen 1889" + BODY, record, "web-search") is None

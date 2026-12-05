@@ -208,6 +208,7 @@ def crossref_metadata(doi):
     _records[key] = {
         "title": title,
         "search_title": f"{title}: {subtitle}" if title and subtitle else title,
+        "subtitle": subtitle,
         "authors": [a["family"] for a in msg.get("author", []) if a.get("family")],
         "years": sorted({parts[0][0] for k in DATE_FIELDS
                          if (parts := (msg.get(k) or {}).get("date-parts")) and parts[0] and parts[0][0]}),

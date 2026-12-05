@@ -411,7 +411,8 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
     often the original's, and it prints the original's DOI ("Replication Registered Report of
     Bastian et al. (2012)");
   - a book-summary site's PDF of a book or chapter (Bookey and similar), or another document
-    with the same title found by web search.
+    with the same title. Crossref often registers only the part before the colon as the title
+    ("Countering Misinformation"), so a copy must also print the subtitle.
 
   When reading a returned PDF, compare its first author and year with the citation.
 
