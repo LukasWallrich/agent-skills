@@ -136,6 +136,25 @@ def test_a_book_summary_is_not_the_book():
     assert ir.summary_host("cdn.bookey.app") and not ir.summary_host("bookeyapp.example.org")
 
 
+AMODIO = {"authors": ["Amodio", "Jost", "Master", "Yee"], "years": [2007]}
+#: "FLoRA Export - selected (93 rows)", as pdftotext reads it: DOIs and truncated titles.
+EXPORT = ("FLoRA Export - selected (93 rows) doi_r study_r resolved_doi_o resolved_title_o user_val_status "
+          + " ".join(f"10.{1000 + i}/x.{i} A replication of study {i}" for i in range(20))
+          + " 10.1038/nn1979 Neurocognitive correlates of l" + BODY + "\f" + "10.1111/y.2 More rows")
+
+
+def test_a_list_of_works_is_not_one_of_them():
+    assert ir.problem(EXPORT, AMODIO, "r2").startswith("a list of works")
+    assert ir.problem(EXPORT, {}, None).startswith("a list of works")
+
+
+def test_a_paper_with_references_on_page_1_is_kept():
+    refs = " ".join(f"Smith (2019). doi:10.{1000 + i}/ref.{i}" for i in range(12))
+    assert ir.problem("Neurocognitive correlates David M. Amodio 2007" + BODY + refs, AMODIO, "r2") is None
+    later = "Neurocognitive correlates David M. Amodio 2007" + BODY + "\f" + refs
+    assert ir.problem(later, {}, None) is None      # DOIs on page 2 and later do not count
+
+
 # ---- wired into download_paper -------------------------------------------------
 
 def test_verify_identity_refuses_what_the_rules_refuse(fetchpdf_stub, monkeypatch):

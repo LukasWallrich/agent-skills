@@ -273,7 +273,7 @@ def verify_identity(path, doi, title, pages, route=None):
     Then `identity_rules` refuses supplements, book summaries and papers about the requested
     one, and, for a `route` that searched by title, a paper without its first author. Authors
     and years come from the Crossref record that `crossref_metadata` fetched for this DOI in
-    this process; without one, only the supplement and summary checks apply.
+    this process; without one, only the supplement, summary and list checks apply.
     """
     with contextlib.redirect_stdout(sys.stderr):
         from fetchpdf.retrieval._util import matched_fraction, squash

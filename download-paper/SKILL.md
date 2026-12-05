@@ -58,7 +58,8 @@ Sources, in order:
 
 Every PDF from steps 2–9 is checked against the requested DOI, title and page range. A
 different paper, a publisher preview of only the first page, the article's supplement, a book
-summary or a paper about this one (a replication naming its author and year) is discarded and
+summary, a list of works (a database export or reading list) or a paper about this one (a
+replication naming its author and year) is discarded and
 the walk moves on to the next candidate. A hit from the web search or Scholar must also print
 the record's first author. `identity_rules.py` has these rules and the cases behind them.
 When a plausible PDF fails the automated identity check, follow [the verification steps below](#verify-pdf-identity) before treating it as a miss.
@@ -412,7 +413,10 @@ Success prints the verified PDF's path on stdout (same contract as `download_pap
     Bastian et al. (2012)");
   - a book-summary site's PDF of a book or chapter (Bookey and similar), or another document
     with the same title. Crossref often registers only the part before the colon as the title
-    ("Countering Misinformation"), so a copy must also print the subtitle.
+    ("Countering Misinformation"), so a copy must also print the subtitle;
+  - a list of works that includes it, such as a database export of DOIs and titles. Fragments
+    of the other rows' titles add up to a title match, so a page 1 with ten or more DOIs and no
+    first author is refused.
 
   When reading a returned PDF, compare its first author and year with the citation.
 

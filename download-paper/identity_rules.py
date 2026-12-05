@@ -10,6 +10,9 @@ front pages. These documents pass it, and each one was returned as a verified pa
   1946), and the replication when the original was requested, because it prints the original's
   DOI and title ("... Replication Registered Report of Bastian et al. (2012)");
 - a commercial book summary that prints the book's title and author (cdn.bookey.app);
+- a list of works that includes it: a two-page "FLoRA Export - selected (93 rows)" table of
+  DOIs and truncated titles was harvested as 10.1038/nn1979, and the title fragments of its
+  other rows lifted fetchpdf's gap-tolerant title match to 0.76;
 - other documents with the same title, found by searching for it (a press kit for another
   book, a book chapter for a journal article), often because Crossref registers only the part
   before the colon as the title ("Countering Misinformation", 10.1027/1016-9040/a000492, got
@@ -27,7 +30,7 @@ import subprocess
 import unicodedata
 
 #: Raise on any rule change: a cache entry checked under an older number is checked again.
-RULES = 2
+RULES = 3
 
 #: Text of the first page that a supplement opens with. Measured on 494 texts from one batch:
 #: it flagged the 6 supplements and nothing else. "View supplementary material" is a Taylor &
@@ -36,6 +39,12 @@ SUPPLEMENT_HEAD = re.compile(
     r"(?<!view )\bsupplement(?:ary|al) (?:information|materials?)\b|\bsupplementary (?:table|figure) s?\d"
     r"|\bin the format provided by the authors and unedited\b", re.I)
 HEAD_CHARS = 300
+
+#: Distinct DOIs on page 1 that make it a list of works (a database export, a reading list)
+#: rather than a paper, unless the first author is printed there too. On 917 cache files a
+#: right copy printed at most 4 on page 1; the FLoRA export printed 94.
+LIST_DOIS = 10
+DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+", re.I)
 
 #: Book-summary and study-guide sites. Their PDFs print the book's title and author.
 SUMMARY_HOSTS = ("bookey.app", "blinkist.com", "getabstract.com", "shortform.com",
@@ -106,6 +115,11 @@ def problem(front, record, route=None):
         return f'a supplement, not the article: page 1 opens with "{found[0]}"'
     if SUMMARY_HEAD.search(head):
         return "a book summary, not the work"
+    page1 = (front or "").split("\f")[0]
+    dois = {d.lower().rstrip(".,;)") for d in DOI.findall(page1)}
+    first = (record.get("authors") or [""])[0]
+    if len(dois) >= LIST_DOIS and not (first and squash(first) in squash(page1)):
+        return f"a list of works, not the paper: page 1 prints {len(dois)} DOIs (a database export or reading list)"
 
     words = fold(front)
     if len(words.replace(" ", "")) < LEGIBLE:
