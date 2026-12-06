@@ -1,6 +1,6 @@
 ---
 name: download-paper
-description: Download and verify academic PDFs by DOI, reuse Zotero and private caches, and add individually requested papers to Zotero. Use when a paper's content is needed or a scholarly claim must be checked. Supports open-access and entitled browser routes.
+description: Download and verify academic PDFs by DOI, reuse Zotero and private caches, add requested papers to Zotero, and file outstanding batch DOIs in its Agent inbox. Use when a paper's content is needed or a scholarly claim must be checked. Supports open-access and entitled browser routes.
 allowed-tools: Bash(*download_paper.py*), Bash(*seed_shared_cache.py*), Bash(*harvest_pdfs.py*), Bash(*institutional_fetch*), Bash(*pdf_version.py*), Bash(*label_version.py*), Bash(pdftotext*), Bash(browse*), Bash(curl*), Bash(file *), Bash(ls *), Bash(pandoc*), Bash(sed *), mcp__browse__*
 ---
 
@@ -35,7 +35,7 @@ is pinned to a commit hash in the script's `# dependencies` header; edit that ha
 Sources, in order:
 
 1. Local cache (a copy of this DOI fetched earlier on this machine)
-2. Your Zotero libraries, personal first and then groups, through the local API
+2. Existing PDF attachments in Zotero, personal library first and then groups
 3. The shared R2 cache (a copy fetched on any device)
 4. Addresses that Unpaywall and Crossref give for the published version, then Wiley's API
    (see *Publisher APIs*)
@@ -151,14 +151,34 @@ Zotero and shared caches until its identity is confirmed.
 
 ### Zotero
 
+When asked for PDFs from Zotero, use the Zotero MCP to search for the requested
+DOI or title, list the matching item's attachments, and retrieve the PDF.
+Limit the lookup to the requested papers and their attachments. Verify each
+PDF's identity before delivering it. Report when the MCP is unavailable.
+
 Each run reports the personal library's state on stderr, whichever route supplies the PDF:
 `ZOTERO=in-library key=<key> pdf=yes|no`, `ZOTERO=not-in-library` or `ZOTERO=unavailable`.
 Here `pdf=yes` means a PDF attachment is available on this machine. Library searches include
 all result pages, and prefer a personal-library copy before consulting group libraries.
 
-**When to pass `--add-to-zotero`:** the user asked for this paper, for its content. Do not pass
-it for batches, `--doi-file` runs, `check-claim`, or papers fetched only to verify a citation.
-If unsure, leave it off and name the paper in your reply so the user can ask.
+#### Zotero Agent inbox for batches
+
+After the download routes for a batch have run, file each DOI still missing
+a verified PDF in the personal library's **Agent inbox** through Zotero MCP.
+Reuse matching DOI records and add them to the collection when needed. Create
+a record from verified DOI metadata when one is missing, and tag outstanding
+records `needs-pdf`. Verify that the requested records are in Agent inbox
+before reporting the batch. Skip filing for read-only and citation-only tasks.
+
+Give Zotero a few minutes, then use MCP to check those records for PDF
+attachments. Verify the identity and version of any PDF that appears, deliver
+it through the batch's usual staging and sync workflow, and report the DOIs
+that still lack verified PDFs. If a write times out, check collection membership
+before retrying.
+
+**When to pass `--add-to-zotero`:** use this flag for an individually requested
+paper. For batches, use the Agent inbox follow-up above after the download
+attempts. Keep `check-claim` and citation verification read-only.
 
 What it does, in the personal library only:
 
@@ -321,6 +341,9 @@ popups) and saves the first PDF that passes the identity check.
 Copies already in `--out`, the local cache, Zotero or R2 count as done and need no browser. They
 can be preprints: pass `--require-version published` when the user wants the published article. A DOI
 with no Crossref title may need `--title`, which works with a single `--doi` only.
+
+Complete the [Agent inbox follow-up](#zotero-agent-inbox-for-batches)
+for any outstanding DOIs before reporting the batch.
 
 **Batches stop at 30 DOIs.** Library licences often prohibit systematic downloading, and a
 publisher can respond by blocking the institution, so report the cap to the user rather than

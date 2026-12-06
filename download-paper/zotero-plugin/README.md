@@ -2,7 +2,8 @@
 
 Lets a tool on your own computer ask Zotero to run **Find Available PDF** for one item. The
 `download-paper` skill uses it for `--zotero-find-pdf`. Without the plugin, that flag only logs a
-line and the download carries on as normal.
+line and the download carries on as normal. For PDFs already attached to Zotero items, use the
+Zotero MCP attachment tools.
 
 ## Not allowed with resolvers that break copyright
 
