@@ -6,7 +6,8 @@ description: Publish a standalone HTML report, plan, findings page, or mock to a
 # Publish an HTML report
 
 Default to **Cloudflare Workers Static Assets**. One persistent site serves reports at
-`https://lukas-reports.<account-subdomain>.workers.dev/<slug>/`, with an index at `/`.
+`https://lukas-reports.<account-subdomain>.workers.dev/<slug>/`. Share the direct URL.
+The site root returns 404, and report responses send `X-Robots-Tag: noindex`.
 Static assets do not require Worker code. Any configured machine can publish: the
 site's file tree lives in a private git repository, and a publish commits one report
 to it, pushes, and deploys the pushed tree. Keep Surge as an explicit fallback;
@@ -79,9 +80,10 @@ Each publishing machine keeps private configuration at `~/.config/deploy-html/`:
 - `repo/`: a checkout of the site repository. It is a cache that every publish resets
   to the remote; `deploy.lock` serializes publications on one machine.
 
-The site repository holds `site/<slug>/` for each report, `site/reports.json` (the
-registry, including removed slugs) and the generated `site/index.html`. The machine
-needs git credentials that can push to it.
+The site repository holds `site/<slug>/` for each report and `site/reports.json`
+for the private registry, including removed slugs. The asset upload excludes the
+registry and the former root index. Worker version previews are disabled. The
+machine needs git credentials that can push to the site repository.
 
 Use **request-secret** to collect missing credentials privately. An account-scoped
 token with `Workers Scripts: Edit` and `Account Settings: Read`, scoped to the

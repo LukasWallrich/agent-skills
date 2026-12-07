@@ -29,11 +29,13 @@ class Site:
         (seed / 'site/older-report').mkdir(parents=True)
         (seed / 'site/older-report/index.html').write_text('prior report')
         (seed / 'site/reports.json').write_text(json.dumps({'older-report': {'url': 'old', 'reservation_url': 'old'}}))
+        (seed / 'site/index.html').write_text('<a href="/older-report/">older-report</a>')
         deploy.git(seed, 'add', '-A')
         deploy.git(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'seed')
         deploy.git(seed, 'push', '--quiet', 'origin', 'HEAD:main')
         self.uploads = []      # the file tree of every Cloudflare upload, in order
         self.before_upload = None
+        self.worker_exists = False
 
     def machine(self, name: str) -> Path:
         state = self.base / name
@@ -53,11 +55,17 @@ class Site:
                 hook()
             if fail:
                 raise ValueError('Cloudflare deploy failed:\nmock')
-            self.uploads.append({str(p.relative_to(site)): p.read_bytes() for p in site.rglob('*') if p.is_file()})
+            excluded = {site / rule.removeprefix('/') for rule in (site / '.assetsignore').read_text().splitlines()}
+            excluded.update({site / '.assetsignore', site / '_headers'})
+            self.uploads.append({str(p.relative_to(site)): p.read_bytes() for p in site.rglob('*') if p.is_file() and p not in excluded})
 
         def fetch(url, token=''):
             if url.endswith('/workers/subdomain'):
                 return b'{"success":true,"result":{"subdomain":"test"}}'
+            if url.endswith('/script-settings'):
+                if self.worker_exists:
+                    return b'{"success":true,"result":{}}'
+                raise urllib.error.HTTPError(url, 404, 'absent', None, None)
             path = url.split('.workers.dev/')[1] + 'index.html'
             if not self.uploads or path not in self.uploads[-1]:
                 raise urllib.error.HTTPError(url, 404, 'absent', None, None)
@@ -85,7 +93,23 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(tree['older-report/index.html'], 'prior report')
         self.assertIn('new report', tree['new-report/index.html'])
         self.assertEqual(self.site.uploads[-1]['older-report/index.html'], b'prior report')
+        self.assertNotIn('index.html', tree)
+        self.assertIn('reports.json', tree)
+        self.assertNotIn('reports.json', self.site.uploads[-1])
+        self.assertEqual(tree['_headers'], '/*\n  X-Robots-Tag: noindex\n')
         self.assertEqual(self.source.read_text(), '<body>new report</body>')
+
+    def test_empty_checkout_cannot_replace_an_existing_worker(self):
+        state = self.site.machine('mac')
+        (state / 'config.json').write_text(json.dumps({'site_repo': str(self.base / 'empty.git')}))
+        subprocess.run(['git', 'init', '--quiet', '--bare', '-b', 'main', str(self.base / 'empty.git')], check=True)
+        self.site.worker_exists = True
+        with self.assertRaisesRegex(ValueError, 'Worker already exists'):
+            self.site.run(state, str(self.source), '--slug', 'new-report')
+        self.assertEqual(self.site.uploads, [])
+        self.site.worker_exists = False
+        self.site.run(state, str(self.source), '--slug', 'new-report')
+        self.assertIn('new-report/index.html', self.site.uploads[-1])
 
     def test_two_machines_publish_independently(self):
         mac, box = self.site.machine('mac'), self.site.machine('box')
@@ -118,7 +142,7 @@ class PublishTests(unittest.TestCase):
         tree = self.site.tree()
         self.assertNotIn('older-report/index.html', tree)
         self.assertTrue(json.loads(tree['reports.json'])['older-report']['removed'])
-        self.assertNotIn('older-report', tree['index.html'])
+        self.assertNotIn('index.html', tree)
         with self.assertRaisesRegex(ValueError, 'stays reserved'):
             self.site.run(mac, str(self.source), '--slug', 'older-report')
 

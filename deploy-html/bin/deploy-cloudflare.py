@@ -7,7 +7,6 @@ A publish commits one report to it, pushes, and deploys the pushed tree.
 import argparse
 import fcntl
 import hashlib
-import html
 import importlib.util
 import json
 import os
@@ -61,9 +60,6 @@ def prepare(source: Path, target: Path, slug: str, comments: bool) -> None:
     page.write_text(content)
 
 
-INDEX_HEAD = '<!doctype html><html><head><meta charset="utf-8"><title>Reports</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E📚%3C/text%3E%3C/svg%3E"></head><body><h1>Reports</h1><ul>'
-
-
 def git(repo: Path, *args: str) -> str:
     result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True)
     if result.returncode:
@@ -101,9 +97,9 @@ def check_tree(site: Path, records: dict) -> None:
 
 def write_site_files(site: Path, records: dict) -> None:
     (site / 'reports.json').write_text(json.dumps(records, indent=2) + '\n')
-    live = sorted(slug for slug, record in records.items() if not record.get('removed'))
-    cards = ''.join(f'<li><a href="/{html.escape(s)}/">{html.escape(s)}</a></li>' for s in live)
-    (site / 'index.html').write_text(INDEX_HEAD + cards + '</ul></body></html>')
+    (site / 'index.html').unlink(missing_ok=True)
+    (site / '.assetsignore').write_text('/reports.json\n/index.html\n')
+    (site / '_headers').write_text('/*\n  X-Robots-Tag: noindex\n')
 
 
 def credentials(state: Path, cfg: dict) -> dict:
@@ -129,7 +125,14 @@ def run_wrangler(state: Path, site: Path, worker: str, env: dict) -> None:
         raise ValueError('Install Wrangler: npm install --prefix ' + str(state / 'tools') + ' wrangler@4')
     with tempfile.TemporaryDirectory(prefix='wrangler-', dir=state) as tmp:
         config = Path(tmp) / 'wrangler.json'
-        config.write_text(json.dumps({'name': worker, 'account_id': env['CLOUDFLARE_ACCOUNT_ID'], 'compatibility_date': '2026-10-07', 'workers_dev': True, 'assets': {'directory': str(site), 'not_found_handling': '404-page'}}))
+        config.write_text(json.dumps({
+            'name': worker,
+            'account_id': env['CLOUDFLARE_ACCOUNT_ID'],
+            'compatibility_date': '2026-10-07',
+            'workers_dev': True,
+            'preview_urls': False,
+            'assets': {'directory': str(site), 'not_found_handling': '404-page'},
+        }))
         result = subprocess.run([str(cli), 'deploy', '--config', str(config)], env={**env, 'WRANGLER_SEND_METRICS': 'false'}, capture_output=True, text=True)
     if result.returncode:
         safe = result.stdout + result.stderr
@@ -210,7 +213,8 @@ def main() -> None:
             return
         env = credentials(state, cfg)
         token, account = env['CLOUDFLARE_API_TOKEN'], env['CLOUDFLARE_ACCOUNT_ID']
-        subdomain = json.loads(fetch(f'https://api.cloudflare.com/client/v4/accounts/{account}/workers/subdomain', token))
+        workers_api = f'https://api.cloudflare.com/client/v4/accounts/{account}/workers'
+        subdomain = json.loads(fetch(workers_api + '/subdomain', token))
         if not subdomain.get('success') or not subdomain.get('result', {}).get('subdomain'):
             raise ValueError('Enable an account workers.dev subdomain in the Cloudflare dashboard first.')
         base = f'https://{worker}.{subdomain["result"]["subdomain"]}.workers.dev'
@@ -219,12 +223,12 @@ def main() -> None:
         site = repo / 'site'
         if not load_records(site):
             try:
-                fetch(base + '/')
+                fetch(f'{workers_api}/scripts/{worker}/script-settings', token)
             except urllib.error.HTTPError as error:
                 if error.code != 404:
                     raise
             else:
-                raise ValueError('Worker already serves a site but the shared site repository is empty. Import the site tree first or choose a new worker_name.')
+                raise ValueError('Worker already exists but the shared site repository is empty. Import the site tree first or choose a new worker_name.')
         reservation, migrated = args.migrate_from or '', ''
         if source is not None:
             if args.migrate_from:
