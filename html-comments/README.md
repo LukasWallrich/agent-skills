@@ -45,7 +45,7 @@ account (`surge login`, or `SURGE_LOGIN`/`SURGE_TOKEN`, or a `~/.netrc` entry fo
 
 ## How Edit mode turns typing into suggestions
 
-The ✏️ button sets `contenteditable` on leaf text blocks (`p`, `li`, `h1`–`h6`, `td`, `th`,
+The ✏️ button (or a double-click on one block, with Edit mode off) sets `contenteditable` on leaf text blocks (`p`, `li`, `h1`–`h6`, `td`, `th`,
 `dd`, `dt`, `figcaption`, `caption`, `blockquote`; a block containing another block is
 skipped in favour of the inner one). Nothing is saved while the reviewer types. When a block
 loses focus:

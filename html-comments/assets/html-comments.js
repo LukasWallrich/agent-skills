@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  var HC_VERSION = '2026-10-02.1';
+  var HC_VERSION = '2026-12-11.1';
 
   // Loading the overlay twice (e.g. a page that both inlines the script and
   // loads it from the asset host) would produce two sidebars, two toolbars and
@@ -414,7 +414,11 @@
   // Two buttons, bottom left, clear of the comment rail on the right:
   // copy the review out, or wipe the stored log to start a fresh round.
   function mountExport() {
-    var pill = 'position:fixed;bottom:14px;z-index:2147483000;border-radius:999px;' +
+    // One flex row, so the buttons never overlap whatever width the font gives them.
+    var bar = document.createElement('div');
+    bar.className = 'hc-ui hc-local-bar';
+    bar.style.cssText = 'position:fixed;bottom:14px;left:14px;z-index:2147483000;display:flex;gap:8px';
+    var pill = 'border-radius:999px;' +
       'padding:9px 16px;font:14px system-ui,-apple-system,sans-serif;cursor:pointer;' +
       'box-shadow:0 6px 20px rgba(0,0,0,.22)';
     var clr = document.createElement('button');
@@ -422,7 +426,7 @@
     clr.className = 'hc-clear';
     clr.textContent = 'Clear';
     clr.title = 'Delete every stored comment on this page';
-    clr.style.cssText = pill + ';left:196px;border:1px solid #12181b;background:#fff;color:#12181b';
+    clr.style.cssText = pill + ';border:1px solid #12181b;background:#fff;color:#12181b';
     clr.addEventListener('click', function () {
       if (clr.textContent === 'Clear') {
         clr.textContent = 'Really clear?';
@@ -432,13 +436,12 @@
       localClear();
       clr.textContent = 'Clear';
     });
-    document.body.appendChild(clr);
 
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'hc-export';
     btn.textContent = 'Copy review for Claude';
-    btn.style.cssText = pill + ';left:14px;border:1px solid #12181b;background:#12181b;color:#fff';
+    btn.style.cssText = pill + ';border:1px solid #12181b;background:#12181b;color:#fff';
     btn.addEventListener('click', function () {
       var text = localMarkdown();
       function done() {
@@ -460,7 +463,9 @@
         navigator.clipboard.writeText(text).then(done, fallback);
       } else { fallback(); }
     });
-    document.body.appendChild(btn);
+    bar.appendChild(btn);
+    bar.appendChild(clr);
+    document.body.appendChild(bar);
   }
 
   /* ------------------------------------------------------------------ *
@@ -1071,7 +1076,7 @@
       // click on highlight -> open sidebar to thread. In Edit mode a click
       // places the caret instead.
       var openThread = function (ev) {
-        if (EDIT_MODE) return;
+        if (EDIT_MODE || ACTIVE) return;
         ev.stopPropagation();
         openSidebar();
         focusThread(th.id, false);
@@ -1111,7 +1116,7 @@
   }
 
   function showSuggestionsEffective() {
-    if (EDIT_MODE) return true; // the reviewer is looking at their own changes
+    if (EDIT_MODE || SOLO) return true; // the reviewer is looking at their own changes
     if (showSuggestions != null) return showSuggestions;
     // default ON when any suggestion exists
     return THREADS.some(function (t) { return t.kind === 'suggestion'; });
@@ -1144,7 +1149,7 @@
 
     UI.editBtn = el('button', {
       class: 'hc-edit-toggle', 'aria-pressed': 'false',
-      title: 'Edit mode: type into the page; changes are kept as suggested edits',
+      title: 'Edit mode: type into the page; changes are kept as suggested edits (or double-click one paragraph to edit just that)',
       onclick: function () { setEditMode(!EDIT_MODE); }
     }, ['✏️']);
 
@@ -1354,7 +1359,7 @@
         el('p', { text: activeFilter === 'all'
           ? 'No comments yet.' : 'No ' + activeFilter + ' threads.' }),
         el('p', { class: 'hc-empty-hint',
-          text: 'Select any text in the page to add a comment or suggestion.' })
+          text: 'Select any text in the page to add a comment or suggestion, or double-click a paragraph to edit it directly.' })
       ]));
     } else {
       threads.forEach(function (th) { UI.list.appendChild(renderThread(th)); });
@@ -1652,8 +1657,9 @@
   function onMouseUp(e) {
     if (e.target.closest && e.target.closest('.hc-ui')) return;
     // Selecting in Edit mode is for overtyping; Comment/Suggest need Edit off.
-    if (EDIT_MODE) { clearToolbar(); return; }
+    if (EDIT_MODE || ACTIVE) { clearToolbar(); return; }
     setTimeout(function () {
+      if (ACTIVE) { clearToolbar(); return; }
       var sel = window.getSelection();
       if (!sel || sel.isCollapsed || !sel.toString().trim() || selectionInsideUI(sel)) {
         clearToolbar();
@@ -1847,30 +1853,36 @@
   // suggestion instead of stacking a new one on top of it (see reconcileEdit).
   var EDIT_MODE = false;
   var ACTIVE = null;  // the block being typed into; see beginEdit
+  var SOLO = null;    // a block made editable by double-click, with Edit mode off
 
   var EDIT_BLOCK_SEL = 'p,li,h1,h2,h3,h4,h5,h6,td,th,dd,dt,figcaption,caption,blockquote';
   // A block holding another block (an li wrapping a p or a nested list) is
   // left alone; the inner blocks are the editable units.
   var EDIT_INNER_SEL = EDIT_BLOCK_SEL + ',div,ul,ol,table,pre,section,article,figure';
 
+  function isEditUnit(b) {
+    if (b.closest('.hc-ui, #hc-root, pre, [contenteditable]')) return false;
+    return !b.querySelector(EDIT_INNER_SEL);
+  }
+
   function editableBlocks() {
-    return Array.prototype.filter.call(document.querySelectorAll(EDIT_BLOCK_SEL), function (b) {
-      if (b.closest('.hc-ui, #hc-root, pre, [contenteditable]')) return false;
-      return !b.querySelector(EDIT_INNER_SEL);
-    });
+    return Array.prototype.filter.call(document.querySelectorAll(EDIT_BLOCK_SEL), isEditUnit);
+  }
+
+  function needName() {
+    // Every suggestion needs an author.
+    if (getName()) return false;
+    openSidebar();
+    UI.whoInput.classList.add('hc-invalid');
+    UI.whoInput.focus();
+    return true;
   }
 
   function setEditMode(on) {
     on = !!on;
     if (on === EDIT_MODE) return;
-    if (on && !getName()) {
-      // Every suggestion needs an author.
-      openSidebar();
-      UI.whoInput.classList.add('hc-invalid');
-      UI.whoInput.focus();
-      return;
-    }
-    if (!on && ACTIVE) commitEdit();
+    if (on && needName()) return;
+    if (ACTIVE) commitEdit();
     EDIT_MODE = on;
     if (on) {
       clearToolbar();
@@ -1953,7 +1965,54 @@
     ACTIVE = null;
     a.block.textContent = '';
     while (a.snapshot.firstChild) a.block.appendChild(a.snapshot.firstChild);
+    if (SOLO === a.block) {
+      SOLO = null;
+      a.block.removeAttribute('contenteditable');
+      a.block.classList.remove('hc-editable', 'hc-solo');
+    }
   }
+
+  // Double-click with Edit mode off: that one block becomes editable, with the
+  // caret where the reviewer clicked. It behaves exactly like a block in Edit
+  // mode and stops being editable when the edit is committed or abandoned.
+  function caretAt(x, y) {
+    if (document.caretRangeFromPoint) return document.caretRangeFromPoint(x, y);
+    var p = document.caretPositionFromPoint && document.caretPositionFromPoint(x, y);
+    if (!p) return null;
+    var r = document.createRange();
+    r.setStart(p.offsetNode, p.offset);
+    return r;
+  }
+
+  document.addEventListener('dblclick', function (e) {
+    if (EDIT_MODE || ACTIVE) return;
+    var t = e.target && (e.target.nodeType === 1 ? e.target : e.target.parentNode);
+    if (!t || !t.closest || t.closest('.hc-ui, #hc-root, a, button, input, textarea, select, summary')) return;
+    var b = t.closest(EDIT_BLOCK_SEL);
+    if (!b || !isEditUnit(b)) return;
+    if (needName()) return;
+    e.preventDefault();
+    clearToolbar();
+    clearComposer();
+    SOLO = b;
+    renderAll(false); // show this reviewer's suggestions as they will be edited
+    b.setAttribute('contenteditable', 'true');
+    b.classList.add('hc-editable', 'hc-solo');
+    b.focus({ preventScroll: true });
+    if (!ACTIVE) beginEdit(b); // focusin normally starts it
+    var r = caretAt(e.clientX, e.clientY);
+    // A double-click lands inside a word; put the caret at its nearer edge.
+    if (r && r.startContainer.nodeType === 3) {
+      var tx = r.startContainer.nodeValue, o = r.startOffset, a = o, z = o;
+      while (a > 0 && /\S/.test(tx.charAt(a - 1))) a--;
+      while (z < tx.length && /\S/.test(tx.charAt(z))) z++;
+      r.setStart(r.startContainer, o - a <= z - o ? a : z);
+    }
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    if (r && b.contains(r.startContainer)) { r.collapse(true); sel.addRange(r); }
+    else { r = document.createRange(); r.selectNodeContents(b); r.collapse(false); sel.addRange(r); }
+  });
 
   function cancelEdit() {
     var a = ACTIVE;
@@ -2133,7 +2192,7 @@
   }
 
   document.addEventListener('focusin', function (e) {
-    if (!EDIT_MODE) return;
+    if (!EDIT_MODE && !SOLO) return;
     var b = editBlockOf(e.target);
     if (!b || (ACTIVE && ACTIVE.block === b)) return;
     if (ACTIVE) commitEdit();
@@ -2156,7 +2215,7 @@
     document.execCommand('insertText', false, t.replace(/\s+/g, ' '));
   });
   document.addEventListener('drop', function (e) {
-    if (EDIT_MODE && editBlockOf(e.target)) e.preventDefault();
+    if ((EDIT_MODE || SOLO) && editBlockOf(e.target)) e.preventDefault();
   });
   window.addEventListener('pagehide', function () { if (ACTIVE) commitEdit(); });
 
@@ -2258,7 +2317,7 @@
   window.__hcState = function () {
     return { version: HC_VERSION, rows: ROWS.length, threads: THREADS.length,
       savedSelection: !!savedSel, composer: !!UI.composer,
-      editMode: EDIT_MODE, editing: !!ACTIVE };
+      editMode: EDIT_MODE, editing: !!ACTIVE, solo: !!SOLO };
   };
 
   // Debug hook: what anchor would the current selection produce?

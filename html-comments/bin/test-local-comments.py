@@ -328,6 +328,65 @@ CASES = [
   return md.indexOf('Anchor: "three"') > -1 && md.indexOf('Replace with: "3"') > -1 &&
     md.indexOf('Replace with: "six and a half"') > -1 && md.indexOf('Context:') > -1 ? "" : md;
 """),
+("double-click edits one block with Edit mode off", """
+  dblclickWord('a', 'three');
+  var st = window.__hcState();
+  if (st.editMode) return "double-click switched Edit mode on";
+  if (!st.editing || !st.solo) return "double-click did not start an edit";
+  if (document.querySelectorAll('[contenteditable="true"]').length !== 1) return "more than the one block editable";
+  if (document.querySelector('.hc-toolbar')) return "Comment/Suggest toolbar shown while editing";
+  overtype(q('#a'), 'three', '3');
+  blurBlock(q('#a'));
+  st = window.__hcState();
+  if (st.editing || st.solo) return "blur did not end the edit";
+  if (document.querySelectorAll('[contenteditable]').length) return "contenteditable left behind";
+  var log = L.log();
+  if (log.length !== 1) return log.length + " rows written";
+  var n = JSON.parse(log[0].note);
+  if (n.via !== 'edit' || n.anchor.quote !== 'three' || n.replacement !== '3') return JSON.stringify(n);
+  return tracked() === 'del:three|ins:3' ? '' : 'tracked: ' + tracked();
+"""),
+("double-click puts the caret where the reviewer clicked", """
+  dblclickWord('a', 'seven');
+  if (!document.execCommand('insertText', false, 'X')) return "execCommand refused";
+  blurBlock(q('#a'));
+  var log = L.log();
+  if (log.length !== 1) return log.length + " rows written";
+  var n = JSON.parse(log[0].note);
+  return /X/.test(n.replacement) && /seven/.test(n.anchor.quote + ' ' + n.replacement) ? '' : JSON.stringify([n.anchor.quote, n.replacement]);
+"""),
+("double-click: Escape abandons the edit and nothing stays editable", """
+  dblclickWord('b', 'ampersand');
+  overtype(q('#b'), 'ampersand', 'and-sign');
+  q('#b').dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+  flush();
+  if (window.__hcState().editing || window.__hcState().solo) return "Escape did not end the edit";
+  if (document.querySelectorAll('[contenteditable]').length) return "contenteditable left behind";
+  if (!q('#b').textContent.includes('ampersand')) return "text not restored";
+  return L.log().length === 0 ? '' : L.log().length + " rows written";
+"""),
+("double-click: a second edit of the same words updates the suggestion", """
+  dblclickWord('a', 'three');
+  overtype(q('#a'), 'three', '3');
+  blurBlock(q('#a'));
+  dblclickWord('a', 'one');
+  overtype(q('#a'), '3', 'III');
+  blurBlock(q('#a'));
+  return tracked() === 'del:three|ins:III' ? '' : 'tracked: ' + tracked();
+"""),
+("double-click on the overlay UI does not start an edit", """
+  q('.hc-toggle').dispatchEvent(new MouseEvent('dblclick', {bubbles: true, detail: 2}));
+  flush();
+  if (window.__hcState().editing) return "the overlay became editable";
+  return document.querySelectorAll('[contenteditable]').length ? "contenteditable set" : '';
+"""),
+("double-click still allows normal commenting afterwards", """
+  dblclickWord('c', 'Gamma');
+  blurBlock(q('#c'));
+  if (L.log().length) return "focus and blur without typing posted something";
+  comment('c', 0, 5, 'comment after a double-click edit');
+  return L.log().length === 1 ? '' : 'commenting broke';
+"""),
 ("nothing is posted to a network", """
   comment('a', 0, 9, 'stays here');
   return window.__hcFetched ? "the overlay called fetch" : "";
@@ -448,6 +507,23 @@ window.addEventListener("load", function () {
       return (n.classList.contains('hc-ins') ? 'ins:' : 'del:') + n.textContent;
     }).join('|');
   }
+  function dblclickWord(id, word) {
+    var b = q('#' + id), w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT), n;
+    while ((n = w.nextNode())) {
+      var k = n.nodeValue.indexOf(word);
+      if (k < 0) continue;
+      var r = document.createRange();
+      r.setStart(n, k); r.setEnd(n, k + word.length);
+      var rect = r.getBoundingClientRect();
+      var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      b.dispatchEvent(new MouseEvent('dblclick', {bubbles: true, cancelable: true, detail: 2,
+        clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2}));
+      flush();
+      return;
+    }
+    throw new Error('"' + word + '" not found in #' + id);
+  }
+  window.dblclickWord = dblclickWord; window.flush = flush;
   window.focusBlock = focusBlock; window.blurBlock = blurBlock; window.edit = edit;
   window.overtype = overtype; window.insertAfter = insertAfter; window.tracked = tracked;
 

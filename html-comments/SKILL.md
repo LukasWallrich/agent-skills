@@ -41,7 +41,7 @@ Reach for the shared endpoint below instead when several people comment on the s
 when threads have to survive the tab, or when the comments need reading back without the
 reviewer pasting them.
 
-`bin/test-local-comments.py` drives local mode, Edit mode included, through 34 cases in
+`bin/test-local-comments.py` drives local mode, Edit mode and double-click editing included, through 40 cases in
 headless Chrome and exits non-zero on any failure. Run it after touching
 `assets/html-comments.js`.
 
@@ -189,6 +189,12 @@ suggestion. Edit mode works in local and shared mode; in shared mode it needs a 
   applied to the editable text.
 - **While Edit mode is on**, selecting text does not offer 💬/✏️ and clicking a highlight
   places the caret; switch Edit mode off to comment or open threads from the page.
+- **Double-click to edit one block** without switching Edit mode on: double-clicking a
+  paragraph, list item, heading or table cell makes just that block editable, with the caret
+  where the reviewer clicked. It then behaves exactly like a block in Edit mode (Enter or
+  clicking away commits, Escape abandons) and stops being editable afterwards. Links, form
+  controls and the overlay are excluded. Because a double-click now edits, comment on a single
+  word by drag-selecting it.
 
 Authorship is the name in the browser, so anyone typing the same name can edit or delete
 that person's records.

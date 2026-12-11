@@ -55,6 +55,9 @@ mark.hc-highlight.hc-anchor { background: transparent; cursor: inherit; }
 .hc-edit-mode .hc-editable:hover { box-shadow: 0 0 0 1px rgba(37, 99, 235, .25); }
 .hc-edit-mode .hc-editable:focus { outline: 2px solid var(--hc-accent); outline-offset: 2px; }
 .hc-edit-mode .hc-editable [contenteditable="false"] { cursor: default; }
+.hc-editable.hc-solo { cursor: text; border-radius: 3px; }
+.hc-editable.hc-solo:focus { outline: 2px solid var(--hc-accent); outline-offset: 2px; }
+.hc-editable.hc-solo [contenteditable="false"] { cursor: default; }
 
 /* ---- Overlay root ---- */
 #hc-root {
