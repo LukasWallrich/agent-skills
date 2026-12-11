@@ -41,7 +41,7 @@ Reach for the shared endpoint below instead when several people comment on the s
 when threads have to survive the tab, or when the comments need reading back without the
 reviewer pasting them.
 
-`bin/test-local-comments.py` drives local mode, Edit mode and double-click editing included, through 40 cases in
+`bin/test-local-comments.py` drives local mode, Edit mode and double-click editing included, through 42 cases in
 headless Chrome and exits non-zero on any failure. Run it after touching
 `assets/html-comments.js`.
 
@@ -162,7 +162,10 @@ project's slug — change it.
 ### What reviewers see
 
 A floating button bottom-right (badge = open-thread count) opens the sidebar; selecting text
-offers 💬 Comment or ✏️ Suggest. Threads can be replied to, resolved and reopened, and
+offers 💬 Comment or ✏️ Suggest. Hovering a paragraph, list item, heading or table cell shows a
+small 💬 in its margin; clicking it comments on the whole block without selecting anything
+(not offered in Edit mode). A double-right-click alternative was rejected: the first right-click
+opens the browser's context menu, which swallows the second. Threads can be replied to, resolved and reopened, and
 whoever posted a comment or reply can edit or delete it. Posting requires a name, remembered
 in that browser.
 

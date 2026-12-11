@@ -387,6 +387,26 @@ CASES = [
   comment('c', 0, 5, 'comment after a double-click edit');
   return L.log().length === 1 ? '' : 'commenting broke';
 """),
+("margin button: hovering a paragraph shows it, clicking comments on the whole paragraph", """
+  q('#c').dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+  var b = q('.hc-para-btn');
+  if (!b || b.style.display === 'none') return "no margin button on hover";
+  b.click();
+  flush();
+  if (!q('.hc-composer textarea')) return "no composer";
+  q('.hc-composer textarea').value = 'whole paragraph';
+  click('.hc-composer .hc-btn-primary');
+  var log = L.log();
+  if (log.length !== 1) return log.length + " rows written";
+  var n = JSON.parse(log[0].note);
+  return n.anchor.quote === q('#c').textContent.trim() && n.text === 'whole paragraph' ? '' : JSON.stringify(n.anchor.quote);
+"""),
+("margin button: not offered in Edit mode", """
+  click('.hc-edit-toggle');
+  q('#c').dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+  var b = q('.hc-para-btn');
+  return !b || b.style.display === 'none' ? '' : "margin button shown in Edit mode";
+"""),
 ("nothing is posted to a network", """
   comment('a', 0, 9, 'stays here');
   return window.__hcFetched ? "the overlay called fetch" : "";

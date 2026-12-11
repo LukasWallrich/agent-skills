@@ -1677,6 +1677,67 @@
     }, 10);
   }
 
+  // Margin 💬: hovering a paragraph, list item, heading or table cell shows a
+  // small button beside it; clicking it comments on the whole block, with no
+  // selecting needed. Not shown in Edit mode or while a block is being edited.
+  var hoverBlock = null, hoverHide = null;
+  function paraBtn() {
+    if (!UI.paraBtn) {
+      UI.paraBtn = el('button', { class: 'hc-ui hc-para-btn', type: 'button',
+        title: 'Comment on this paragraph', 'aria-label': 'Comment on this paragraph',
+        onclick: function (ev) { ev.stopPropagation(); commentOnBlock(UI.paraBtn._block); } }, ['💬']);
+      UI.paraBtn.addEventListener('mouseenter', function () { clearTimeout(hoverHide); });
+      UI.paraBtn.addEventListener('mouseleave', scheduleParaHide);
+      document.body.appendChild(UI.paraBtn);
+    }
+    return UI.paraBtn;
+  }
+  function scheduleParaHide() {
+    clearTimeout(hoverHide);
+    hoverHide = setTimeout(hideParaBtn, 400);
+  }
+  function hideParaBtn() {
+    clearTimeout(hoverHide);
+    if (UI.paraBtn) UI.paraBtn.style.display = 'none';
+    hoverBlock = null;
+  }
+  function showParaBtn(b) {
+    var btn = paraBtn();
+    btn._block = b;
+    hoverBlock = b;
+    btn.style.display = 'block';
+    var r = b.getBoundingClientRect(), w = btn.offsetWidth || 28;
+    var cw = document.documentElement.clientWidth;
+    // Right margin when there is room, else the left one.
+    var left = r.right + 8 + w <= cw - 4 ? r.right + 8 : Math.max(4, r.left - w - 8);
+    btn.style.top = (window.scrollY + r.top) + 'px';
+    btn.style.left = (window.scrollX + left) + 'px';
+  }
+  function commentOnBlock(b) {
+    if (!b) return;
+    var range = document.createRange();
+    range.selectNodeContents(b);
+    var anchor;
+    try { anchor = anchorFromRange(range); } catch (err) {
+      console.warn('[html-comments] could not anchor paragraph:', err);
+      return;
+    }
+    savedSel = { anchor: anchor, quote: anchor.quote, rect: b.getBoundingClientRect() };
+    hideParaBtn();
+    window.getSelection().removeAllRanges();
+    openComposer('comment');
+  }
+  document.addEventListener('mouseover', function (e) {
+    var t = e.target;
+    if (!t || !t.closest || t.closest('.hc-ui')) return;
+    if (EDIT_MODE || ACTIVE) { if (hoverBlock) hideParaBtn(); return; }
+    var b = t.closest(EDIT_BLOCK_SEL);
+    if (b && !isEditUnit(b)) b = null;
+    if (!b || !b.textContent.trim()) { if (hoverBlock) scheduleParaHide(); return; }
+    clearTimeout(hoverHide);
+    if (b !== hoverBlock) showParaBtn(b);
+  });
+
   function showToolbar(range) {
     clearToolbar();
     var rect = range.getBoundingClientRect();
@@ -1887,6 +1948,7 @@
     if (on) {
       clearToolbar();
       clearComposer();
+      hideParaBtn();
       editableBlocks().forEach(function (b) {
         b.setAttribute('contenteditable', 'true');
         b.classList.add('hc-editable');
@@ -1994,6 +2056,7 @@
     e.preventDefault();
     clearToolbar();
     clearComposer();
+    hideParaBtn();
     SOLO = b;
     renderAll(false); // show this reviewer's suggestions as they will be edited
     b.setAttribute('contenteditable', 'true');
