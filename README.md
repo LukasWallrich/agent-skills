@@ -191,12 +191,13 @@ Each imported skill retains Theo Browne's MIT licence in its own `LICENSE` file.
 - `full-send`: the same complete workflow through an authorized merge. Keeps the
   upstream “full send” trigger.
 - `council`: three independent reviewers: Astra 6.3 (`codex`), Opus 5.6 (`claude`),
-  and Gemini Neon High (`agy`). Each runs through its own CLI only, including
-  inside T3; never OpenCode or OpenRouter. Defaults to at most three rounds.
+  and Gemini Neon High (`agy`). They run as T3 delegates inside T3 and through
+  their own CLIs elsewhere; never OpenCode or OpenRouter. Defaults to at most
+  three rounds.
 - `file-pr` and `leaving-pr-comments`: dependencies for filing PRs and writing
   attributed comments. Posting still requires authorization for the task.
 
-Local changes pin the review models and CLI routes, bound council rounds, preserve
+Local changes pin the review models and routes, bound council rounds, preserve
 important research-integrity findings in sol-loop, register PRs with T3, and retain
 unresolved review comments across pushes. The watcher documents the no-bot and
 no-CI cases. `modernize` and `takeover` are not included.

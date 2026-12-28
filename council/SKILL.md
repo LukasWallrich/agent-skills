@@ -10,78 +10,52 @@ relevant checks. Give council the updated implementation; do not defer known
 fixes until reviews return. If the user wants to discard the implementation
 and explore new ideas, skip fixes to code being replaced.
 
-Bring in these three reviewers, each through its own CLI, at high effort:
+Bring in these three reviewers at high effort. In T3, run each as a T3
+delegate, so the user can see it in the thread:
 
-- **GPT Astra 6.3:** `gpt-6.3-astra` through `codex exec`.
-- **Claude Opus 5.6:** `claude-opus-5-6` through `claude --print`.
-- **Antigravity Neon:** `Gemini Neon (High)` through `agy --print`.
+| Reviewer | `providerInstanceId` | `model` | `options` |
+| --- | --- | --- | --- |
+| GPT Astra 6.3 | `codex` | `gpt-6.3-astra` | `reasoningEffort: high` |
+| Claude Opus 5.6 | `claudeAgent` | `claude-opus-5-6` | `effort: high` |
+| Gemini Neon | `antigravity` | `gemini-4-neon` | `thought_level: high` |
 
-Use this roster exactly unless the user explicitly changes it. Verify the
-Neon display name with `agy models`. Never use OpenCode or OpenRouter for
-any member, and never run Astra or Opus through Antigravity. These are direct
-CLI runs even in T3: do not use `delegate_task`, native harness subagents,
-or top-level threads as an alternative transport. If a required CLI or model
-is unavailable, report the blocker rather than substituting.
+Use this roster exactly unless the user explicitly changes it. Each model runs
+only through the provider listed: never OpenCode or OpenRouter for any member,
+and never Astra or Opus through Antigravity. If a provider or model is
+unavailable, report the blocker rather than substituting.
 
-## Run the CLI reviewers
+Without `delegate_task` (outside T3), or when the user asks for CLI runs, use
+[`CLI.md`](CLI.md) for this step instead.
 
-Create a unique scratch directory outside the reviewed repository for each
-round. Set `repo` to the repository's absolute path and `scratch_round` to
-that directory. Prepare separate `astra-prompt.txt`, `opus-prompt.txt`, and
-`neon-prompt.txt` files with the same request, scope, relevant evidence,
-checks, and absolute input paths. Each run has no conversation history.
-For code reviews, include the base SHA, scoped diff, relevant untracked
-files, and enough surrounding code to assess callers. Ask for concrete
-findings with file locations, evidence, severity, and an explicit verdict.
-Tell each reviewer not to edit, run other reviewers, or post externally.
+## Run the reviewers
 
-Run these three commands in parallel using the harness's supported
-background/session mechanism, with the working directory set to `repo`.
-Retain all process handles and use distinct files for each reviewer:
+1. Call `orchestrator_capabilities` once per thread and check the three rows
+   above against it.
+2. Create a new review folder for the round, outside the reviewed repository.
+   Put one prompt file in it with the request, scope, relevant evidence, checks,
+   and absolute input paths. Delegates have no conversation history. For code
+   reviews, include the base SHA, scoped diff, relevant untracked files, and
+   enough surrounding code to assess callers. Ask for concrete findings with
+   file locations, evidence, severity, and an explicit verdict.
+3. Send three `delegate_task` calls in one message, with `role: "review"`, the
+   `target` from the table, a title naming the round and reviewer, and the same
+   `task`: read the prompt file, follow it, and put the full review in the final
+   reply.
+4. Give the user the three `link` values, then end your turn or do unrelated
+   work. Each completion wakes the thread.
 
-```bash
-codex exec --ignore-user-config --sandbox read-only \
-  --model gpt-6.3-astra -c 'model_reasoning_effort="high"' \
-  -c 'approval_policy="never"' --cd "$repo" --json \
-  --output-last-message "$scratch_round/astra.txt" - \
-  < "$scratch_round/astra-prompt.txt" \
-  > "$scratch_round/astra.jsonl" 2> "$scratch_round/astra.err"
+Delegates have full access, so the task text is what keeps a review read-only
+and independent. State in it: change no files outside a new directory under
+`/tmp`, post nothing externally, start no other agents, and read only the review
+folder, the reviewed repository, and public sources, not other threads. Put
+prior findings they need in the prompt file. If the user wants reviewers kept unaware of something, such as
+earlier scores, leave it out of both the prompt and the review folder.
 
-claude --print --model claude-opus-5-6 --effort high \
-  --restricted --tools "Read,Glob,Grep" --allowedTools "Read,Glob,Grep" \
-  --permission-mode dontAsk --permission-prompts none \
-  --strict-mcp-config --no-chrome --disable-slash-commands \
-  --no-session-persistence --output-format json \
-  --add-dir "$repo" --add-dir "$scratch_round" \
-  < "$scratch_round/opus-prompt.txt" \
-  > "$scratch_round/opus.json" 2> "$scratch_round/opus.err"
-
-agy --print "$(cat "$scratch_round/neon-prompt.txt")" \
-  --model "Gemini Neon (High)" --sandbox \
-  --disable-slash-commands --add-dir "$repo" --add-dir "$scratch_round" \
-  --print-timeout 10m \
-  > "$scratch_round/neon.txt" 2> "$scratch_round/neon.err"
-```
-
-If `repo` is not a Git repository, such as a manuscript folder, add
-`--skip-git-repo-check` to the Codex command; it refuses to start otherwise.
-
-For Neon, the effort level is part of the model name; `agy` rejects a separate
-`--effort`. Append to its prompt: "Put your whole result in your reply; do not
-create files or run commands. End with your answer under a heading
-`## Answer`." Its sandbox denies commands and writes; a denied tool may discard
-the answer despite exit code 0. Supply the diff in its prompt so it need not
-run Git.
-
-Do not edit reviewed files while the reviewers run. Wait for all processes
-and read their answers before reporting. An empty answer, timeout, model
-mismatch, or failed/denied necessary tool call is not approval. Inspect
-`astra.txt` and its JSONL events; for Opus, inspect `result`, `is_error`,
-`permission_denials`, and `modelUsage` in `opus.json`; for Neon, reject error
-or "no output produced" responses. Stop a failed process before retrying;
-do not duplicate active work. Report the selected model and effort, and
-distinguish returned model identity from the requested setting when the CLI
-does not expose it.
+Leave the reviewed files unchanged until all three reviews are in. An empty
+answer, timeout, model mismatch, or failed necessary tool call is not approval.
+Stop a failed delegate with `task_cancel` before retrying. Report the requested
+model and effort, and the `executedModel` when T3 returns one. Start new
+delegates for each round.
 
 ## Integrate the findings
 
@@ -103,9 +77,9 @@ Rounds: 2
 
 | Delegate | Round 1 | Round 2 |
 | --- | --- | --- |
-| GPT Astra 6.3 (Codex CLI) | 8/10 | 10/10 |
-| Claude Opus 5.6 (Claude CLI) | 7/10 | 9/10 |
-| Gemini Neon High (Antigravity CLI) | 7/10 | 9/10 |
+| GPT Astra 6.3 (Codex) | 8/10 | 10/10 |
+| Claude Opus 5.6 (Claude) | 7/10 | 9/10 |
+| Gemini Neon High (Antigravity) | 7/10 | 9/10 |
 ```
 
 If a delegate gives no score, write `no score`. Do not invent one.
@@ -113,7 +87,7 @@ If the PR is open, edit the description. Do not post a comment for this.
 If there is no PR, put the same results in the final reply only.
 
 Verify findings yourself. If you agree, make the smallest relevant changes
-and request a fresh CLI review after behavior changes. Send each new round
+and request a fresh review after behavior changes. Send each new round
 the original brief, all prior findings, responses, and unresolved objections;
 ask it to focus on changed code and open findings. Model scores and agreement
 do not replace direct checks of correctness.
