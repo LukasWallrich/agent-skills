@@ -28,7 +28,7 @@ Write a UTF-8 launch JSON file under the target project's `work/`. Treat this as
   "threadId": "FRESH-UUID",
   "projectId": "PROJECT-ID",
   "title": "Latest extraction update",
-  "modelSelection": {"instanceId": "codex", "model": "gpt-6.1-sol"},
+  "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
   "runtimeMode": "full-access",
   "interactionMode": "default",
   "workspaceStrategy": {"type": "root"},

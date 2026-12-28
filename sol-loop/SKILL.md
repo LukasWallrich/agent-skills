@@ -45,7 +45,7 @@ missing or pre-failing checks in the brief.
 
 ## 2. Start Sol
 
-Use **GPT Sol 6.1 (`gpt-6.1-sol`) through the Codex CLI only**, at high
+Use **GPT Sol 6.2 (`gpt-6.2-sol`) through the Codex CLI only**, at high
 reasoning effort. This applies in T3 too. Do not route the reviewer through
 OpenCode, OpenRouter, T3 `delegate_task`, another provider's CLI, or native
 harness subagents. If the CLI or model is unavailable, report the blocker;
@@ -57,7 +57,7 @@ that directory. Write the complete brief to `sol-prompt.txt` there, then run:
 
 ```bash
 codex exec --ignore-user-config --sandbox read-only \
-  --model gpt-6.1-sol -c 'model_reasoning_effort="high"' \
+  --model gpt-6.2-sol -c 'model_reasoning_effort="high"' \
   -c 'approval_policy="never"' --cd "$repo" --json \
   --output-last-message "$scratch_round/sol.txt" - \
   < "$scratch_round/sol-prompt.txt" \

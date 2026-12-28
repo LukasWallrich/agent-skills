@@ -183,7 +183,7 @@ Adapted from [t3dotgg/tstack](https://github.com/t3dotgg/tstack) at
 [`1085050`](https://github.com/t3dotgg/tstack/tree/1085050f3baed1ac724caa4a8166145fb2ac88af).
 Each imported skill retains Theo Browne's MIT licence in its own `LICENSE` file.
 
-- `sol-loop`: bounded code review with GPT Sol 6.1 through the Codex CLI.
+- `sol-loop`: bounded code review with GPT Sol 6.2 through the Codex CLI.
 - `babysit-pr`: monitor CI and review findings, using T3's native watcher when
   available and the bundled `pr-wait` helper elsewhere.
 - `full-stop`: implement, prove, review, file, and monitor a PR, leaving it unmerged.
