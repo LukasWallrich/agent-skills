@@ -190,8 +190,8 @@ Each imported skill retains Theo Browne's MIT licence in its own `LICENSE` file.
   Keeps the upstream trigger, including emphatic “Full stop.” wording.
 - `full-send`: the same complete workflow through an authorized merge. Keeps the
   upstream “full send” trigger.
-- `council`: three independent reviewers: Sol 6.1 (`codex`), Opus 5.5 (`claude`),
-  and Gemini 4 Argon High (`agy`). Each runs through its own CLI only, including
+- `council`: three independent reviewers: Astra 6.3 (`codex`), Opus 5.6 (`claude`),
+  and Gemini Neon High (`agy`). Each runs through its own CLI only, including
   inside T3; never OpenCode or OpenRouter. Defaults to at most three rounds.
 - `file-pr` and `leaving-pr-comments`: dependencies for filing PRs and writing
   attributed comments. Posting still requires authorization for the task.

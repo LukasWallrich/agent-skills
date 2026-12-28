@@ -12,13 +12,13 @@ and explore new ideas, skip fixes to code being replaced.
 
 Bring in these three reviewers, each through its own CLI, at high effort:
 
-- **GPT Sol 6.1:** `gpt-6.1-sol` through `codex exec`.
-- **Claude Opus 5.5:** `claude-opus-5-5` through `claude --print`.
-- **Antigravity Argon:** `Gemini 4 Argon (High)` through `agy --print`.
+- **GPT Astra 6.3:** `gpt-6.3-astra` through `codex exec`.
+- **Claude Opus 5.6:** `claude-opus-5-6` through `claude --print`.
+- **Antigravity Neon:** `Gemini Neon (High)` through `agy --print`.
 
 Use this roster exactly unless the user explicitly changes it. Verify the
-Argon display name with `agy models`. Never use OpenCode or OpenRouter for
-any member, and never run Sol or Opus through Antigravity. These are direct
+Neon display name with `agy models`. Never use OpenCode or OpenRouter for
+any member, and never run Astra or Opus through Antigravity. These are direct
 CLI runs even in T3: do not use `delegate_task`, native harness subagents,
 or top-level threads as an alternative transport. If a required CLI or model
 is unavailable, report the blocker rather than substituting.
@@ -27,8 +27,8 @@ is unavailable, report the blocker rather than substituting.
 
 Create a unique scratch directory outside the reviewed repository for each
 round. Set `repo` to the repository's absolute path and `scratch_round` to
-that directory. Prepare separate `sol-prompt.txt`, `opus-prompt.txt`, and
-`argon-prompt.txt` files with the same request, scope, relevant evidence,
+that directory. Prepare separate `astra-prompt.txt`, `opus-prompt.txt`, and
+`neon-prompt.txt` files with the same request, scope, relevant evidence,
 checks, and absolute input paths. Each run has no conversation history.
 For code reviews, include the base SHA, scoped diff, relevant untracked
 files, and enough surrounding code to assess callers. Ask for concrete
@@ -41,13 +41,13 @@ Retain all process handles and use distinct files for each reviewer:
 
 ```bash
 codex exec --ignore-user-config --sandbox read-only \
-  --model gpt-6.1-sol -c 'model_reasoning_effort="high"' \
+  --model gpt-6.3-astra -c 'model_reasoning_effort="high"' \
   -c 'approval_policy="never"' --cd "$repo" --json \
-  --output-last-message "$scratch_round/sol.txt" - \
-  < "$scratch_round/sol-prompt.txt" \
-  > "$scratch_round/sol.jsonl" 2> "$scratch_round/sol.err"
+  --output-last-message "$scratch_round/astra.txt" - \
+  < "$scratch_round/astra-prompt.txt" \
+  > "$scratch_round/astra.jsonl" 2> "$scratch_round/astra.err"
 
-claude --print --model claude-opus-5-5 --effort high \
+claude --print --model claude-opus-5-6 --effort high \
   --restricted --tools "Read,Glob,Grep" --allowedTools "Read,Glob,Grep" \
   --permission-mode dontAsk --permission-prompts none \
   --strict-mcp-config --no-chrome --disable-slash-commands \
@@ -56,23 +56,28 @@ claude --print --model claude-opus-5-5 --effort high \
   < "$scratch_round/opus-prompt.txt" \
   > "$scratch_round/opus.json" 2> "$scratch_round/opus.err"
 
-agy --print "$(cat "$scratch_round/argon-prompt.txt")" \
-  --model "Gemini 4 Argon (High)" --effort high --sandbox \
+agy --print "$(cat "$scratch_round/neon-prompt.txt")" \
+  --model "Gemini Neon (High)" --sandbox \
   --disable-slash-commands --add-dir "$repo" --add-dir "$scratch_round" \
   --print-timeout 10m \
-  > "$scratch_round/argon.txt" 2> "$scratch_round/argon.err"
+  > "$scratch_round/neon.txt" 2> "$scratch_round/neon.err"
 ```
 
-For Argon, append: "Put your whole result in your reply; do not create files
-or run commands. End with your answer under a heading `## Answer`." Its
-sandbox denies commands and writes; a denied tool may discard the answer
-despite exit code 0. Supply the diff in its prompt so it need not run Git.
+If `repo` is not a Git repository, such as a manuscript folder, add
+`--skip-git-repo-check` to the Codex command; it refuses to start otherwise.
+
+For Neon, the effort level is part of the model name; `agy` rejects a separate
+`--effort`. Append to its prompt: "Put your whole result in your reply; do not
+create files or run commands. End with your answer under a heading
+`## Answer`." Its sandbox denies commands and writes; a denied tool may discard
+the answer despite exit code 0. Supply the diff in its prompt so it need not
+run Git.
 
 Do not edit reviewed files while the reviewers run. Wait for all processes
 and read their answers before reporting. An empty answer, timeout, model
 mismatch, or failed/denied necessary tool call is not approval. Inspect
-`sol.txt` and its JSONL events; for Opus, inspect `result`, `is_error`,
-`permission_denials`, and `modelUsage` in `opus.json`; for Argon, reject error
+`astra.txt` and its JSONL events; for Opus, inspect `result`, `is_error`,
+`permission_denials`, and `modelUsage` in `opus.json`; for Neon, reject error
 or "no output produced" responses. Stop a failed process before retrying;
 do not duplicate active work. Report the selected model and effort, and
 distinguish returned model identity from the requested setting when the CLI
@@ -98,9 +103,9 @@ Rounds: 2
 
 | Delegate | Round 1 | Round 2 |
 | --- | --- | --- |
-| GPT Sol 6.1 (Codex CLI) | 8/10 | 10/10 |
-| Claude Opus 5.5 (Claude CLI) | 7/10 | 9/10 |
-| Gemini 4 Argon High (Antigravity CLI) | 7/10 | 9/10 |
+| GPT Astra 6.3 (Codex CLI) | 8/10 | 10/10 |
+| Claude Opus 5.6 (Claude CLI) | 7/10 | 9/10 |
+| Gemini Neon High (Antigravity CLI) | 7/10 | 9/10 |
 ```
 
 If a delegate gives no score, write `no score`. Do not invent one.
